@@ -1,11 +1,12 @@
 //! CPIME-Next Windows 桌面端廣東話雙軌輸入法前端 (`cpime-win`)
 //!
-//! 啟動後常駐於背景，透過 `WH_KEYBOARD_LL` 全域鍵盤攔截與無焦點 GDI 雙緩衝浮動視窗，
-//! 讓使用者可直接在記事本 (Notepad)、瀏覽器 (Chrome / Edge)、VS Code 等任何 Windows 應用程式中
-//! 流暢輸入廣東話（支援標準粵拼、教院/耶魯/劉錫祥/港式拼法、懶音容錯、首字母簡拼、打英文直出中文與智慧自造詞）。
+//! 啟動後常駐於背景，透過單例互斥鎖保護、`WH_KEYBOARD_LL` 全域鍵盤攔截、
+//! `EVENT_SYSTEM_FOREGROUND` 前景視窗切換監聽與無焦點 GDI 雙緩衝浮動視窗，
+//! 讓使用者可直接在任意 Windows 應用程式中流暢輸入廣東話。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub mod config;
 pub mod hook;
 pub mod injector;
 pub mod overlay;
@@ -14,16 +15,48 @@ pub mod tray;
 use std::env;
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use cpime_core::{CpimeEngine, OutputMode};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND,
+};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, SetProcessDPIAware, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, MessageBoxW, PostMessageW, SetProcessDPIAware,
+    TranslateMessage, EVENT_SYSTEM_FOREGROUND, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
-use crate::hook::{install_keyboard_hook, uninstall_keyboard_hook};
-use crate::overlay::{init_overlay_window, update_overlay, ImeMode, OverlayDisplay};
+use crate::config::WindowsConfig;
+use crate::hook::{install_keyboard_hook_with_config, uninstall_keyboard_hook};
+use crate::overlay::{
+    get_overlay_hwnd, init_overlay_window, update_overlay, ImeMode, OverlayDisplay,
+    WM_CPIME_FOREGROUND_CHANGED,
+};
 use crate::tray::{init_tray_icon, remove_tray_icon};
+
+/// 將 Rust `&str` 轉為以 `\0` 結尾的 UTF-16 `Vec<u16>`
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 以 GUI `MessageBoxW` 顯示錯誤或提示（確保 Release 無主控台模式亦能清晰回報）
+fn show_message_box(title: &str, body: &str, is_error: bool) {
+    let w_title = to_wide_null(title);
+    let w_body = to_wide_null(body);
+    let flags = MB_OK | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(null_mut(), w_body.as_ptr(), w_title.as_ptr(), flags);
+    }
+}
 
 /// 取得目前執行檔 (`.exe`) 所在的資料夾路徑
 fn exe_dir() -> Option<PathBuf> {
@@ -38,7 +71,6 @@ fn resolve_sys_db_path_from(
     cwd: Option<&Path>,
     fallback_default: PathBuf,
 ) -> PathBuf {
-    // 1. 第一優先：與 .exe 同級的可攜式相對路徑 (assets/cpime_dict.db 或 ./cpime_dict.db)
     if let Some(dir) = exe_dir {
         let portable_candidates = [
             dir.join("assets").join("cpime_dict.db"),
@@ -51,7 +83,6 @@ fn resolve_sys_db_path_from(
         }
     }
 
-    // 2. 第二優先：工作目錄相對路徑與開發環境 (cargo run) 回退路徑
     if let Some(wd) = cwd {
         let cwd_candidates = [
             wd.join("assets").join("cpime_dict.db"),
@@ -84,7 +115,6 @@ fn resolve_sys_db_path() -> PathBuf {
 
 /// 依可攜式優先順序解析個人學習詞庫 (`user_dict.db`) 路徑
 fn resolve_user_db_path_from(exe_dir: Option<&Path>, default_user_path: PathBuf) -> PathBuf {
-    // 1. 若處於可攜式發佈目錄（exe 同級已有 user_dict.db 或系統詞庫），直接在 exe 同目錄生成/讀取 user_dict.db
     if let Some(dir) = exe_dir {
         let portable_user_db = dir.join("user_dict.db");
         let has_portable_sys_db =
@@ -94,14 +124,12 @@ fn resolve_user_db_path_from(exe_dir: Option<&Path>, default_user_path: PathBuf)
         }
     }
 
-    // 2. 開發環境回退至專案目錄 /core/assets/user_dict.db
     if let Some(parent) = default_user_path.parent() {
         if parent.exists() {
             return default_user_path;
         }
     }
 
-    // 3. 若無專案目錄則優先於 exe 同級目錄生成，最後才退至使用者設定檔目錄
     if let Some(dir) = exe_dir {
         return dir.join("user_dict.db");
     }
@@ -120,48 +148,131 @@ fn resolve_user_db_path() -> PathBuf {
     resolve_user_db_path_from(exe_dir().as_deref(), CpimeEngine::default_user_db_path())
 }
 
+/// 前景視窗切換監聽回呼：通知主視窗清空未完成拼音緩衝並隱藏浮動視窗
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let overlay_hwnd = get_overlay_hwnd();
+        if !overlay_hwnd.is_null() {
+            PostMessageW(overlay_hwnd, WM_CPIME_FOREGROUND_CHANGED, 0, 0);
+        }
+    }
+}
+
 fn main() {
-    unsafe {
-        // 啟用高 DPI 感知，確保微軟正黑體在 4K / 縮放螢幕上清晰銳利且游標座標不偏移
-        SetProcessDPIAware();
+    // 1. 單例互斥鎖保護，避免重複雙擊開啟多個互搶全域鍵盤 Hook 的實例
+    let mutex_name = to_wide_null("Local\\CPIME_Next_SingleInstance_Mutex");
+    let single_mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if !single_mutex.is_null() {
+            unsafe {
+                CloseHandle(single_mutex);
+            }
+        }
+        show_message_box(
+            "CPIME-Next 廣東話輸入法",
+            "CPIME-Next 已經在背景執行中，請於右下角系統工作列圖示操作或切換輸入法。",
+            false,
+        );
+        return;
     }
 
+    unsafe {
+        // 2. 初始化 COM STA（供 MSAA IAccessible 游標位置查詢使用）
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+
+        // 3. 啟用 Per-Monitor V2 高 DPI 感知，若舊版 Windows 不支援則回退至 SetProcessDPIAware
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDPIAware();
+        }
+    }
+
+    let config = WindowsConfig::load_or_default();
     let sys_db_path = resolve_sys_db_path();
     let user_db_path = resolve_user_db_path();
 
-    let engine = match CpimeEngine::open_with_user_dict(&sys_db_path, &user_db_path) {
+    let mut engine = match CpimeEngine::open_with_user_dict(&sys_db_path, &user_db_path) {
         Ok(eng) => eng,
         Err(err) => {
-            eprintln!(
-                "[錯誤] 無法載入 CPIME 詞庫資料庫:\n  系統詞庫: {}\n  個人詞庫: {}\n  原因: {}",
+            let msg = format!(
+                "無法載入 CPIME 詞庫資料庫:\n\n系統詞庫: {}\n個人詞庫: {}\n原因: {}",
                 sys_db_path.display(),
                 user_db_path.display(),
                 err
             );
+            eprintln!("[錯誤] {}", msg);
+            show_message_box("CPIME-Next 啟動失敗", &msg, true);
+            unsafe {
+                CoUninitialize();
+                if !single_mutex.is_null() {
+                    CloseHandle(single_mutex);
+                }
+            }
             std::process::exit(1);
         }
     };
+    engine.set_fuzzy_config(config.to_fuzzy_config());
 
     let overlay_hwnd = match init_overlay_window() {
         Ok(hwnd) => hwnd,
         Err(err) => {
             eprintln!("[錯誤] {}", err);
+            show_message_box("CPIME-Next 啟動失敗", &err, true);
+            unsafe {
+                CoUninitialize();
+                if !single_mutex.is_null() {
+                    CloseHandle(single_mutex);
+                }
+            }
             std::process::exit(1);
         }
     };
 
     if let Err(err) = init_tray_icon(overlay_hwnd) {
         eprintln!("[錯誤] {}", err);
+        show_message_box("CPIME-Next 啟動失敗", &err, true);
+        unsafe {
+            CoUninitialize();
+            if !single_mutex.is_null() {
+                CloseHandle(single_mutex);
+            }
+        }
         std::process::exit(1);
     }
 
-    let hhook = match install_keyboard_hook(engine) {
+    let hhook = match install_keyboard_hook_with_config(engine, config.clone()) {
         Ok(h) => h,
         Err(err) => {
             remove_tray_icon();
             eprintln!("[錯誤] {}", err);
+            show_message_box("CPIME-Next 啟動失敗", &err, true);
+            unsafe {
+                CoUninitialize();
+                if !single_mutex.is_null() {
+                    CloseHandle(single_mutex);
+                }
+            }
             std::process::exit(1);
         }
+    };
+
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
     };
 
     println!("======================================================================");
@@ -172,34 +283,47 @@ fn main() {
     println!("----------------------------------------------------------------------");
     println!("  【按鍵與系統列操作指南】");
     println!("  • 中/英切換 : 單按 [Left Shift]、[Ctrl + Space] 或左鍵點擊右下角圖示");
-    println!("  • 英譯粵整句: 按 [Ctrl + Shift + E]（顯示「譯」）或直接輸入 ';' / '/' 前綴 + 英文句子");
-    println!("  • 口語/書面 : 按 [Ctrl + Shift + S] 或 [F4] 秒速切換 [粵·口語] / [粵·書面]");
-    println!("  • 右鍵選單  : 右鍵點擊系統列「粵 / 書 / 英」圖示開啟功能選單");
-    println!("  • 空白鍵    : [Space] 將當頁第 1 順位候選詞上屏");
-    println!("  • 數字選字  : [1] ~ [9] 選擇對應序號候選詞上屏");
+    println!(
+        "  • 英譯粵整句: 按 [{}]（顯示「譯」）或直接輸入 ';' / '/' 前綴 + 英文句子",
+        config.en_sentence_hotkey().display_label()
+    );
+    println!(
+        "  • 口語/書面 : 按 [{}] 秒速切換 [粵·口語] / [粵·書面]",
+        config.output_hotkey().display_label()
+    );
+    println!("  • 全/半形標點: 按 [Ctrl + .] 或透過系統列右鍵選單切換");
+    println!("  • 選字/導覽 : [Space] 上屏高亮詞、[←/→] 移動高亮、[1~9/小鍵盤] 選字、[Ctrl+1~9] 忘記詞條");
     println!("  • 英文直出  : [Enter] 將目前輸入的英文字母直接上屏（如打英文單字）");
-    println!("  • 候選翻頁  : [-] / [=] 或 [PageUp] / [PageDown] 切換上/下一頁");
+    println!("  • 候選翻頁  : [-] / [=] 或 [PageUp] / [PageDown] 或 [↑/↓] 切換上/下一頁");
     println!("  • 修正/取消 : [Backspace] 刪除拼音字元、[Esc] 清空當前輸入");
-    println!("  • 結束程式  : 右鍵選單「結束 CPIME-Next」、[Ctrl + Alt + Q] 或終端機 [Ctrl + C]");
+    println!("  • 結束程式  : 右鍵選單「結束 CPIME-Next」、[Ctrl + Alt + Q]");
     println!("======================================================================\n");
 
-    // 啟動時於游標旁短暫顯示 [粵·口語] 狀態提示
     update_overlay(OverlayDisplay::ModeToast {
         mode: ImeMode::Cantonese,
         output_mode: OutputMode::Colloquial,
     });
 
-    // 進入 Win32 訊息迴圈（維持 WH_KEYBOARD_LL 攔截器、系統列圖示與無焦點浮動視窗運作）
     unsafe {
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        if !fg_hook.is_null() {
+            UnhookWinEvent(fg_hook);
+        }
     }
 
     uninstall_keyboard_hook(hhook);
     remove_tray_icon();
+    unsafe {
+        CoUninitialize();
+        if !single_mutex.is_null() {
+            CloseHandle(single_mutex);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +338,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = env::temp_dir().join(format!("cpime_portable_test_{}_{}", std::process::id(), nanos));
+        let base = env::temp_dir().join(format!(
+            "cpime_portable_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         let portable_dir = base.join("portable");
         let portable_assets = portable_dir.join("assets");
         let empty_cwd = base.join("empty_cwd");
@@ -229,7 +357,6 @@ mod tests {
         let dev_sys_db = dev_assets.join("cpime_dict.db");
         let dev_user_db = dev_assets.join("user_dict.db");
 
-        // 同時建立開發環境 DB 與可攜式目錄 assets/cpime_dict.db，驗證可攜式路徑絕對優先
         fs::write(&dev_sys_db, b"dev").unwrap();
         fs::write(&portable_assets_db, b"portable_assets").unwrap();
         fs::write(&portable_root_db, b"portable_root").unwrap();
@@ -243,7 +370,6 @@ mod tests {
             portable_dir.join("user_dict.db")
         );
 
-        // 移除 assets/cpime_dict.db 後，應命中同級 ./cpime_dict.db
         fs::remove_file(&portable_assets_db).unwrap();
         assert_eq!(
             resolve_sys_db_path_from(Some(&portable_dir), Some(&empty_cwd), dev_sys_db.clone()),
@@ -254,7 +380,6 @@ mod tests {
             portable_dir.join("user_dict.db")
         );
 
-        // 若執行檔目錄內皆無詞庫（如 cargo run 在 target/debug 執行），應回退至開發環境路徑
         fs::remove_file(&portable_root_db).unwrap();
         assert_eq!(
             resolve_sys_db_path_from(Some(&portable_dir), Some(&empty_cwd), dev_sys_db.clone()),
@@ -268,4 +393,3 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
-

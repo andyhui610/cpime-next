@@ -346,4 +346,112 @@ fn test_case_c_cantonese_stopword_firewall_prevents_garbage_phrases() {
     }
 }
 
+/// 案例 D（P0 回歸測試）：
+/// 1. `cancel_context()` 切斷序列且不把未完成字元寫入自造詞；
+/// 2. `commit_prediction()` 推進 `last_committed_word` 並解鎖下一層 Bigram 聯想；
+/// 3. `lookup_with_limit(input, 60)` 與 `commit_candidate` 索引完全一致；
+/// 4. `user_bigrams` 的 `next_code` 批次查詢確實命中 `idx_user_bi_next_code` 索引。
+#[test]
+fn test_case_d_cancel_context_prediction_cache_and_bigram_index() {
+    let mut engine = setup_test_engine();
+
+    // 1. cancel_context() 不應將跨過刪除動作的相鄰字誤結算為自造詞
+    select_word(&mut engine, "hing", "興");
+    engine.cancel_context();
+    select_word(&mut engine, "jyu", "如");
+    engine.clear_context();
+    assert!(
+        engine.user_dict.query_all_custom_phrases().is_empty(),
+        "呼叫 cancel_context() 後不應合成「興如」自造詞"
+    );
+
+    // 2. commit_prediction() 推進聯想鏈：今 -> 日 -> 去
+    engine.record_selection("gam", "今", None);
+    engine.record_selection("jat", "日", Some("今"));
+    engine.record_selection("heoi", "去", Some("日"));
+    engine.clear_context();
+
+    engine.record_selection("gam", "今", None);
+    let preds1 = engine.get_predictions(5);
+    assert!(
+        preds1.iter().any(|c| c.word == "日" && c.matched_code == "jat"),
+        "選「今」後聯想應包含「日」，實際：{:?}",
+        preds1
+    );
+    engine.commit_prediction("日", "jat");
+    assert_eq!(engine.last_committed_word.as_deref(), Some("日"));
+    let preds2 = engine.get_predictions(5);
+    assert!(
+        preds2.iter().any(|c| c.word == "去"),
+        "點選聯想「日」後，應推進至下一層聯想「去」，實際：{:?}",
+        preds2
+    );
+
+    // 3. lookup_with_limit(60) 後緊接 commit_candidate(idx) 應完全吻合
+    engine.clear_context();
+    let pool = engine.lookup_with_limit("san", 60);
+    assert!(!pool.is_empty());
+    let target_idx = pool.len() - 1;
+    let expected_word = pool[target_idx].word.clone();
+    let committed = engine.commit_candidate("san", target_idx);
+    assert_eq!(committed.as_deref(), Some(expected_word.as_str()));
+
+    // 4. 檢查 user_bigrams 批次查詢計畫命中覆蓋索引 idx_user_bi_next_code
+    let mut stmt = engine
+        .user_dict
+        .connection()
+        .prepare("EXPLAIN QUERY PLAN SELECT prev_word, next_code, zh_word FROM user_bigrams WHERE next_code IN (?1)")
+        .expect("EXPLAIN QUERY PLAN 應可準備");
+    let details: Vec<String> = stmt
+        .query_map(["jat"], |row| row.get::<_, String>(3))
+        .expect("查詢執行計畫應成功")
+        .flatten()
+        .collect();
+    assert!(
+        details.iter().any(|d| d.contains("idx_user_bi_next_code")),
+        "user_bigrams 查詢應使用 idx_user_bi_next_code 索引，實際計畫：{:?}",
+        details
+    );
+}
+
+/// 案例 E（P1 優化回歸測試）：
+/// 1. 支援多字詞組合造詞（如「香港 + 日」<= 4 字）；
+/// 2. 無痕模式 (`incognito_mode`) 下選字不寫入 `user_dict`；
+/// 3. 支援 TSV 匯出與匯入跨裝置同步。
+#[test]
+fn test_case_e_multichar_phrase_incognito_and_tsv_sync() {
+    let mut engine = setup_test_engine();
+
+    // 1. 多字詞組合造詞：兩次選「香港」+「日」合成「香港日」
+    for _ in 0..2 {
+        select_word(&mut engine, "hoenggong", "香港");
+        select_word(&mut engine, "jat", "日");
+        engine.clear_context();
+    }
+    let custom_cands = engine.get_candidates("hoenggongjat");
+    assert!(!custom_cands.is_empty());
+    assert_eq!(custom_cands[0].word, "香港日");
+
+    // 2. 無痕模式不寫入個人詞庫
+    engine.set_incognito_mode(true);
+    select_word(&mut engine, "san", "晨");
+    engine.set_incognito_mode(false);
+    engine.clear_context();
+    // 確認沒有為 "san" -> "晨" 寫入記錄
+    assert!(
+        engine.user_dict.query_unigrams("san").is_empty(),
+        "無痕模式下不應將 'san' -> '晨' 寫入 user_unigrams"
+    );
+
+    // 3. TSV 匯出與匯入到另一個引擎
+    let tsv = engine.export_user_dict_tsv();
+    assert!(tsv.contains("香港日\thoenggongjat\thgj"));
+
+    let target_engine = setup_test_engine();
+    let imported = target_engine.import_user_dict_tsv(&tsv);
+    assert!(imported >= 1);
+    let target_cands = target_engine.get_candidates("hoenggongjat");
+    assert_eq!(target_cands[0].word, "香港日");
+}
+
 

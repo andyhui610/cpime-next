@@ -2,19 +2,20 @@
 //!
 //! 實作結構化「港式英文片語與語法槽位字典（Slot Grammar Lexicon）」及廣東話語序重組演算法：
 //! 1. 將輸入英文句子正規化（支援 `;` 或 `/` 前綴觸發、縮寫展開與小寫 Token 化）。
-//! 2. 透過最長片語優先匹配（Longest Phrase Matching）將片段歸類為：
-//!    `[Subject]`、`[Time]`、`[Negation/Aux]`、`[With_Modifier]`、`[Transport_Modifier]`、
-//!    `[Place_Modifier]`、`[Action_Verb_Object]`、`[Particle]`。
+//! 2. 透過 `OnceLock` 首詞雜湊索引進行單次最長片語優先匹配（Longest Phrase Matching），並支援組合式介詞片語與詞形還原，
+//!    將片段歸類為 `[Subject]`、`[Time]`、`[Negation/Aux]`、`[With_Modifier]`、`[Transport_Modifier]`、`[Place_Modifier]`、`[Action]`、`[Particle]`。
 //! 3. 自動將伴隨 (`with ...`)、交通工具 (`by ...`/`on foot`) 與地點/時間狀語搬移至核心動詞前，
 //!    按道地廣東話語序 `[Subject] + [Time] + [Negation/Aux] + [With] + [Transport] + [Place] + [Action] + [Particle]` 組裝。
-//! 4. 支援口語 (`OutputMode::Colloquial`) 與書面語 (`OutputMode::Written`) 雙語體、進行式與過去式，
-//!    並對未收錄的一般動詞與受詞退回查詢 `english_dict` 進行動賓合成。
+//! 4. 一次解析產出雙語體槽位結構，同步渲染口語 (`OutputMode::Colloquial`) 與書面語 (`OutputMode::Written`)，
+//!    妥善處理 `won't`、過去否定 (`didn't`)、進行式與靜態係動詞 (`am/is/are`) 及進行式否定。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use rusqlite::{params, Connection};
 
 use crate::engine::{Candidate, CandidateSource, OutputMode};
+use crate::phonetics::is_standard_jyutping_syllable;
 
 /// 英文整句直出廣東話翻譯引擎
 pub struct EnSentenceTranslator;
@@ -263,6 +264,13 @@ const SLOT_LEXICON: &[LexiconEntry] = &[
         is_past: false,
     },
     // ── 否定與助動詞 [NegAux] ───────────────────────────────────────────────
+    LexiconEntry {
+        phrase: &["will", "not"],
+        slot: SlotKind::NegAux,
+        colloquial: &["唔會"],
+        written: &["不會"],
+        is_past: false,
+    },
     LexiconEntry {
         phrase: &["do", "not"],
         slot: SlotKind::NegAux,
@@ -718,6 +726,23 @@ const SLOT_LEXICON: &[LexiconEntry] = &[
     },
 ];
 
+/// 以首詞建立 `SLOT_LEXICON` 雜湊索引（每桶依片語長度由長到短排序，消除線性掃描）
+fn lexicon_index() -> &'static HashMap<&'static str, Vec<usize>> {
+    static INDEX: OnceLock<HashMap<&'static str, Vec<usize>>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        for (idx, entry) in SLOT_LEXICON.iter().enumerate() {
+            if let Some(&first) = entry.phrase.first() {
+                map.entry(first).or_default().push(idx);
+            }
+        }
+        for bucket in map.values_mut() {
+            bucket.sort_by(|&a, &b| SLOT_LEXICON[b].phrase.len().cmp(&SLOT_LEXICON[a].phrase.len()));
+        }
+        map
+    })
+}
+
 /// 一般單字動詞表（用於動賓動態組合，例如 `eat apple` -> `食蘋果`）
 struct VerbSpec {
     colloquial: &'static str,
@@ -1008,47 +1033,181 @@ fn lookup_builtin_noun(token: &str) -> Option<(&'static str, &'static str)> {
         "book" | "books" => Some(("書", "書")),
         "friend" | "friends" => Some(("朋友", "朋友")),
         "food" => Some(("嘢食", "食物")),
+        "student" | "students" => Some(("學生", "學生")),
+        "teacher" | "teachers" => Some(("老師", "老師")),
+        "doctor" | "doctors" => Some(("醫生", "醫生")),
+        "happy" => Some(("開心", "開心")),
+        "tired" => Some(("攰", "累")),
+        "busy" => Some(("忙", "忙")),
+        "hungry" => Some(("肚餓", "餓")),
+        "park" => Some(("公園", "公園")),
+        "library" => Some(("圖書館", "圖書館")),
+        "hospital" => Some(("醫院", "醫院")),
+        "office" => Some(("寫字樓", "辦公室")),
+        "restaurant" => Some(("餐廳", "餐廳")),
         _ => None,
     }
 }
 
-/// 透過 SQLite `english_dict` 查詢未知英文單字的中文字詞（區分口語與書面語排序）
-fn query_english_dict_word(
+/// 產生英文單字詞形還原候選清單（處理複數 `-s/-es/-ies`、過去式 `-ed/-ied` 與進行式 `-ing`）
+fn lemmatize_candidates(token: &str) -> Vec<String> {
+    let mut cands = vec![token.to_string()];
+    if token.len() > 4 && token.ends_with("ies") {
+        cands.push(format!("{}y", &token[..token.len() - 3]));
+    }
+    if token.len() > 4 && token.ends_with("es") {
+        cands.push(token[..token.len() - 2].to_string());
+    }
+    if token.len() > 3 && token.ends_with('s') && !token.ends_with("ss") {
+        cands.push(token[..token.len() - 1].to_string());
+    }
+    if token.len() > 4 && token.ends_with("ied") {
+        cands.push(format!("{}y", &token[..token.len() - 3]));
+    }
+    if token.len() > 4 && token.ends_with("ed") {
+        cands.push(token[..token.len() - 2].to_string());
+        cands.push(format!("{}e", &token[..token.len() - 2]));
+    }
+    if token.len() > 5 && token.ends_with("ing") {
+        cands.push(token[..token.len() - 3].to_string());
+        cands.push(format!("{}e", &token[..token.len() - 3]));
+    }
+    cands
+}
+
+/// 一次查詢取得未知英文單字的 `(口語首選, 書面語首選)`，支援基礎詞形還原
+fn query_english_dict_dual(
     conn: Option<&Connection>,
     token: &str,
-    prefer_written: bool,
-) -> Option<String> {
-    let conn = conn?;
-    let order_clause = if prefer_written {
-        "ORDER BY is_colloquial ASC, weight DESC LIMIT 1"
-    } else {
-        "ORDER BY is_colloquial DESC, weight DESC LIMIT 1"
-    };
-    let sql = format!(
-        "SELECT zh_word FROM english_dict WHERE en_word = ?1 {}",
-        order_clause
-    );
-    if let Ok(mut stmt) = conn.prepare_cached(&sql) {
-        if let Ok(word) = stmt.query_row(params![token], |row| row.get::<_, String>(0)) {
-            return Some(word);
+) -> Option<(String, String)> {
+    let candidates = lemmatize_candidates(token);
+    for cand in &candidates {
+        if let Some((c, w)) = lookup_builtin_noun(cand) {
+            return Some((c.to_string(), w.to_string()));
         }
     }
+
+    let conn = conn?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT zh_word, is_colloquial FROM english_dict WHERE en_word = ?1 ORDER BY weight DESC LIMIT 8",
+        )
+        .ok()?;
+
+    for cand in &candidates {
+        let Ok(rows) = stmt.query_map(params![cand], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))
+        }) else {
+            continue;
+        };
+        let mut best_colloquial: Option<String> = None;
+        let mut best_written: Option<String> = None;
+        let mut fallback_first: Option<String> = None;
+
+        for (zh, is_colloq) in rows.flatten() {
+            if fallback_first.is_none() {
+                fallback_first = Some(zh.clone());
+            }
+            if is_colloq != 0 && best_colloquial.is_none() {
+                best_colloquial = Some(zh.clone());
+            }
+            if is_colloq == 0 && best_written.is_none() {
+                best_written = Some(zh.clone());
+            }
+        }
+
+        if let Some(first) = fallback_first {
+            let col = best_colloquial.unwrap_or_else(|| first.clone());
+            let writ = best_written.unwrap_or(first);
+            return Some((col, writ));
+        }
+    }
+
     None
+}
+
+/// 判斷 token 是否屬於常見英文功能詞（用於防止將 `gam jat` 等帶空格粵拼誤判為英文整句）
+#[inline]
+fn is_common_english_function_or_pronoun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "i" | "we"
+            | "you"
+            | "he"
+            | "she"
+            | "they"
+            | "it"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "our"
+            | "their"
+            | "am"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "the"
+            | "a"
+            | "an"
+            | "to"
+            | "by"
+            | "at"
+            | "in"
+            | "on"
+            | "with"
+            | "for"
+            | "from"
+            | "of"
+            | "not"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "will"
+            | "go"
+            | "have"
+            | "has"
+            | "had"
+            | "eat"
+            | "drink"
+    )
 }
 
 /// 判斷是否應該啟動「英文整句直出廣東話模式」
 /// - `en_sentence_mode` 為 `true` 時一律觸發
 /// - 輸入以 `;` 或 `/` 開頭（免切換前綴）
-/// - 或去除前後空白後仍包含空白字元 `' '`（代表多單字英文句子）
+/// - 含空白字元的多單字輸入，且非純帶空格標準粵拼（如 `"gam jat"` 不會誤觸，而英文句子會正常觸發）
 pub fn is_en_sentence_trigger(raw_input: &str, en_sentence_mode: bool) -> bool {
     let trimmed = raw_input.trim_start();
     if trimmed.is_empty() {
         return false;
     }
-    en_sentence_mode
-        || trimmed.starts_with(';')
-        || trimmed.starts_with('/')
-        || raw_input.trim().contains(' ')
+    if en_sentence_mode || trimmed.starts_with(';') || trimmed.starts_with('/') {
+        return true;
+    }
+    let body = raw_input.trim();
+    if !body.contains(' ') {
+        return false;
+    }
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.len() < 2 {
+        return false;
+    }
+    let all_jyutping = words.iter().all(|w| {
+        let alpha: String = w
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        !alpha.is_empty() && is_standard_jyutping_syllable(&alpha)
+    });
+    let has_en_marker = words
+        .iter()
+        .any(|w| is_common_english_function_or_pronoun(&w.to_ascii_lowercase()));
+
+    !(all_jyutping && !has_en_marker)
 }
 
 /// 剝除觸發前綴（`;` 或 `/`）並回傳乾淨的原始英文展示文字與小寫 Token 清單
@@ -1064,7 +1223,6 @@ fn preprocess_input(raw_input: &str) -> (String, Vec<String>) {
     let mut tokens = Vec::new();
 
     for raw_tok in without_prefix.split_whitespace() {
-        // 移除前後常見標點，保留內部縮寫撇號 (')
         let cleaned = raw_tok
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
             .to_ascii_lowercase();
@@ -1116,6 +1274,22 @@ fn preprocess_input(raw_input: &str) -> (String, Vec<String>) {
                 tokens.push("will".to_string());
                 tokens.push("not".to_string());
             }
+            "isn't" => {
+                tokens.push("is".to_string());
+                tokens.push("not".to_string());
+            }
+            "aren't" => {
+                tokens.push("are".to_string());
+                tokens.push("not".to_string());
+            }
+            "wasn't" => {
+                tokens.push("was".to_string());
+                tokens.push("not".to_string());
+            }
+            "weren't" => {
+                tokens.push("were".to_string());
+                tokens.push("not".to_string());
+            }
             "wanna" => {
                 tokens.push("want".to_string());
                 tokens.push("to".to_string());
@@ -1139,7 +1313,7 @@ fn preprocess_input(raw_input: &str) -> (String, Vec<String>) {
     (display_original, tokens)
 }
 
-/// 針對片語清單執行笛卡兒組合（限制最大產出數以確保 < 1ms 延遲）
+/// 針對片語清單執行笛卡兒組合（達上限僅截斷當前槽位展開以免截斷後續動作槽位）
 fn combine_slots(parts: &[Vec<String>], max_out: usize) -> Vec<String> {
     let mut results = vec![String::new()];
     for options in parts {
@@ -1147,13 +1321,13 @@ fn combine_slots(parts: &[Vec<String>], max_out: usize) -> Vec<String> {
             continue;
         }
         let mut next = Vec::new();
-        for prefix in &results {
+        'slot_fill: for prefix in &results {
             for opt in options {
                 let mut s = prefix.clone();
                 s.push_str(opt);
                 next.push(s);
                 if next.len() >= max_out {
-                    return next;
+                    break 'slot_fill;
                 }
             }
         }
@@ -1197,104 +1371,273 @@ fn format_progressive_action(verb: &str, obj: Option<&str>, is_written: bool) ->
     }
 }
 
-/// 依語法槽位建構特定語體（口語或書面語）的所有可能句子
-fn build_style_sentences(
+/// 雙語體槽位候選項目 `(口語候選清單, 書面語候選清單)`
+type DualSlot = (Vec<String>, Vec<String>);
+
+/// 單次解析產出的結構化語法槽位 AST
+struct ParsedSlots {
+    subjects: Vec<DualSlot>,
+    times: Vec<DualSlot>,
+    neg_auxs: Vec<DualSlot>,
+    with_mods: Vec<DualSlot>,
+    transport_mods: Vec<DualSlot>,
+    place_mods: Vec<DualSlot>,
+    actions: Vec<DualSlot>,
+    has_past: bool,
+    has_neg_past: bool,
+}
+
+impl ParsedSlots {
+    fn render(&self, is_written: bool) -> Vec<String> {
+        let pick = |slots: &[DualSlot]| -> Vec<Vec<String>> {
+            slots
+                .iter()
+                .map(|(col, writ)| if is_written { writ.clone() } else { col.clone() })
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+
+        let mut actions_vec = pick(&self.actions);
+        // 僅在帶有過去式標記且非否定過去式（如 did not -> 冇）時才補上「咗」/「了」
+        if self.has_past && !self.has_neg_past {
+            if let Some(first_action) = actions_vec.first_mut() {
+                for act in first_action.iter_mut() {
+                    *act = inject_past_marker(act, is_written);
+                }
+            }
+        }
+
+        let mut ordered_slots: Vec<Vec<String>> = Vec::new();
+        ordered_slots.extend(pick(&self.subjects));
+        ordered_slots.extend(pick(&self.times));
+        ordered_slots.extend(pick(&self.neg_auxs));
+        ordered_slots.extend(pick(&self.with_mods));
+        ordered_slots.extend(pick(&self.transport_mods));
+        ordered_slots.extend(pick(&self.place_mods));
+        ordered_slots.extend(actions_vec);
+
+        if ordered_slots.is_empty() {
+            return Vec::new();
+        }
+        combine_slots(&ordered_slots, 6)
+    }
+}
+
+/// 檢查位置 `start` 之後是否存在進行式 `-ing` 動詞（決定 `am/is/are` 為進行式助動詞或靜態係動詞）
+fn has_upcoming_progressive(tokens: &[String], start: usize) -> bool {
+    for tok in tokens.iter().skip(start) {
+        if matches!(tok.as_str(), "not" | "really" | "still" | "currently") {
+            continue;
+        }
+        if let Some(v) = lookup_verb(tok) {
+            return v.is_prog;
+        }
+        return tok.ends_with("ing") && tok.len() > 4;
+    }
+    false
+}
+
+/// 檢查位置 `start` 之後是否緊接地名介詞片語（如 `at home` / `in hong kong`）
+fn has_upcoming_place_prep(tokens: &[String], start: usize) -> bool {
+    let mut i = start;
+    while i < tokens.len() && tokens[i] == "not" {
+        i += 1;
+    }
+    tokens
+        .get(i)
+        .is_some_and(|t| matches!(t.as_str(), "at" | "in"))
+}
+
+/// 解析介詞片語後的名詞片語 (`with <NP>`, `by <NP>`, `at/in <NP>`, `to <NP>`)
+fn parse_noun_phrase(
     tokens: &[String],
+    start: usize,
     conn: Option<&Connection>,
-    is_written: bool,
-) -> Vec<String> {
-    if tokens.is_empty() {
-        return Vec::new();
+) -> Option<(String, String, usize)> {
+    let mut idx = start;
+    let mut poss_c = "";
+    let mut poss_w = "";
+
+    while idx < tokens.len() {
+        match tokens[idx].as_str() {
+            "a" | "an" | "the" => idx += 1,
+            "my" => {
+                poss_c = "我";
+                poss_w = "我的";
+                idx += 1;
+                break;
+            }
+            "your" => {
+                poss_c = "你";
+                poss_w = "你的";
+                idx += 1;
+                break;
+            }
+            "his" | "her" => {
+                poss_c = "佢";
+                poss_w = "他的";
+                idx += 1;
+                break;
+            }
+            _ => break,
+        }
     }
 
-    let mut subjects: Vec<Vec<String>> = Vec::new();
-    let mut times: Vec<Vec<String>> = Vec::new();
-    let mut neg_auxs: Vec<Vec<String>> = Vec::new();
-    let mut with_mods: Vec<Vec<String>> = Vec::new();
-    let mut transport_mods: Vec<Vec<String>> = Vec::new();
-    let mut place_mods: Vec<Vec<String>> = Vec::new();
-    let mut actions: Vec<Vec<String>> = Vec::new();
-    let mut has_past = false;
-    let mut has_progressive_be = false;
+    while idx < tokens.len() && matches!(tokens[idx].as_str(), "a" | "an" | "the") {
+        idx += 1;
+    }
 
-    let mut idx = 0;
+    let head = tokens.get(idx)?;
+    if matches!(
+        head.as_str(),
+        "with" | "by" | "at" | "in" | "on" | "to" | "today" | "tomorrow" | "yesterday"
+    ) {
+        return None;
+    }
+    let (head_c, head_w) = query_english_dict_dual(conn, head)?;
+    Some((
+        format!("{poss_c}{head_c}"),
+        format!("{poss_w}{head_w}"),
+        idx + 1,
+    ))
+}
+
+/// 單次解析英文 Token 序列為結構化雙語體 `ParsedSlots`
+fn parse_slots(tokens: &[String], conn: Option<&Connection>) -> ParsedSlots {
+    let mut parsed = ParsedSlots {
+        subjects: Vec::new(),
+        times: Vec::new(),
+        neg_auxs: Vec::new(),
+        with_mods: Vec::new(),
+        transport_mods: Vec::new(),
+        place_mods: Vec::new(),
+        actions: Vec::new(),
+        has_past: false,
+        has_neg_past: false,
+    };
+
+    if tokens.is_empty() {
+        return parsed;
+    }
+
+    let lex_idx = lexicon_index();
+    let mut has_progressive_be = false;
+    let mut idx = 0usize;
+
     while idx < tokens.len() {
-        // 1. 最長片語優先匹配 SLOT_LEXICON
+        let tok = tokens[idx].as_str();
+
+        // 1. 透過首詞雜湊索引進行最長片語優先匹配 SLOT_LEXICON
         let mut best_entry: Option<&LexiconEntry> = None;
-        let mut best_len = 0;
-        for entry in SLOT_LEXICON {
-            let len = entry.phrase.len();
-            if len > best_len
-                && idx + len <= tokens.len()
-                && tokens[idx..idx + len]
-                    .iter()
-                    .zip(entry.phrase.iter())
-                    .all(|(a, b)| a == b)
-            {
-                best_entry = Some(entry);
-                best_len = len;
+        if let Some(bucket) = lex_idx.get(tok) {
+            for &entry_idx in bucket {
+                let entry = &SLOT_LEXICON[entry_idx];
+                let len = entry.phrase.len();
+                if idx + len <= tokens.len()
+                    && tokens[idx..idx + len]
+                        .iter()
+                        .zip(entry.phrase.iter())
+                        .all(|(a, b)| a == b)
+                {
+                    best_entry = Some(entry);
+                    break;
+                }
             }
         }
 
         if let Some(entry) = best_entry {
             if entry.is_past {
-                has_past = true;
+                parsed.has_past = true;
             }
-            let choices: Vec<String> = if is_written {
-                entry.written.iter().map(|s| (*s).to_string()).collect()
-            } else {
-                entry.colloquial.iter().map(|s| (*s).to_string()).collect()
-            };
+            if entry.slot == SlotKind::NegAux
+                && (entry.colloquial.contains(&"冇") || entry.written.contains(&"沒有"))
+            {
+                parsed.has_neg_past = true;
+            }
 
-            if !choices.is_empty() {
+            let col: Vec<String> = entry.colloquial.iter().map(|s| (*s).to_string()).collect();
+            let writ: Vec<String> = entry.written.iter().map(|s| (*s).to_string()).collect();
+            if !col.is_empty() || !writ.is_empty() {
                 match entry.slot {
-                    SlotKind::Subject => subjects.push(choices),
-                    SlotKind::Time => times.push(choices),
-                    SlotKind::NegAux => neg_auxs.push(choices),
-                    SlotKind::WithModifier => with_mods.push(choices),
-                    SlotKind::TransportModifier => transport_mods.push(choices),
-                    SlotKind::PlaceModifier => place_mods.push(choices),
-                    SlotKind::Action => actions.push(choices),
+                    SlotKind::Subject => parsed.subjects.push((col, writ)),
+                    SlotKind::Time => parsed.times.push((col, writ)),
+                    SlotKind::NegAux => {
+                        // 進行式否定修正（如 "I am not eating" -> 我冇食緊嘢 / 我唔係食緊嘢）
+                        if entry.phrase == ["not"] && has_progressive_be {
+                            parsed.neg_auxs.push((
+                                vec!["冇".to_string(), "唔係".to_string()],
+                                vec!["沒有".to_string(), "不是".to_string()],
+                            ));
+                        } else {
+                            parsed.neg_auxs.push((col, writ));
+                        }
+                    }
+                    SlotKind::WithModifier => parsed.with_mods.push((col, writ)),
+                    SlotKind::TransportModifier => parsed.transport_mods.push((col, writ)),
+                    SlotKind::PlaceModifier => parsed.place_mods.push((col, writ)),
+                    SlotKind::Action => parsed.actions.push((col, writ)),
                     SlotKind::Particle => {
-                        // `already` 不一定固定置尾；透過 `has_past` 補 `咗` 並可視需要省略重複
                         if entry.phrase != ["already"] {
-                            actions.push(choices);
+                            parsed.actions.push((col, writ));
                         }
                     }
                     SlotKind::StopFiller => {}
                 }
             }
-            idx += best_len;
+            idx += entry.phrase.len();
             continue;
         }
 
-        // 2. 處理 be 動詞（進行式偵測）與冠詞 / 填充字
-        let tok = tokens[idx].as_str();
+        // 2. 處理 be 動詞：區分「進行式助動詞」與「靜態係動詞（係 / 是）」
         if matches!(tok, "am" | "is" | "are" | "was" | "were") {
             if matches!(tok, "was" | "were") {
-                has_past = true;
+                parsed.has_past = true;
             }
-            has_progressive_be = true;
+            if has_upcoming_progressive(tokens, idx + 1) {
+                has_progressive_be = true;
+            } else if !has_upcoming_place_prep(tokens, idx + 1) {
+                // 靜態係動詞句（例如 "I am a student" -> "我係學生"）
+                parsed
+                    .actions
+                    .push((vec!["係".to_string()], vec!["是".to_string()]));
+            }
             idx += 1;
             continue;
         }
+
+        // 3. 組合式介詞片語規則（with <NP> / by <NP> / at|in <NP> / to <NP>）
+        if matches!(tok, "with" | "by" | "at" | "in" | "to") {
+            if let Some((np_c, np_w, next_idx)) = parse_noun_phrase(tokens, idx + 1, conn) {
+                match tok {
+                    "with" => parsed
+                        .with_mods
+                        .push((vec![format!("同{np_c}")], vec![format!("和{np_w}")])),
+                    "by" => parsed
+                        .transport_mods
+                        .push((vec![format!("搭{np_c}")], vec![format!("乘{np_w}")])),
+                    "at" | "in" => parsed
+                        .place_mods
+                        .push((vec![format!("喺{np_c}")], vec![format!("在{np_w}")])),
+                    "to" => parsed
+                        .actions
+                        .push((vec![format!("去{np_c}")], vec![format!("去{np_w}")])),
+                    _ => {}
+                }
+                idx = next_idx;
+                continue;
+            }
+        }
+
         if matches!(tok, "a" | "an" | "the" | "to") {
             idx += 1;
             continue;
         }
 
-        // 3. 一般單字動詞 + 可選受詞（如 eat apple -> 食蘋果, I am eating -> 我食緊嘢）
+        // 4. 一般單字動詞 + 可選受詞（支援詞形還原）
         if let Some(vspec) = lookup_verb(tok) {
             if vspec.is_past {
-                has_past = true;
+                parsed.has_past = true;
             }
-            let verb_str = if is_written {
-                vspec.written
-            } else {
-                vspec.colloquial
-            };
-
-            // 檢查下一個 Token 是否為受詞（跳過冠詞 a/an/the，且不吞掉介詞片語開頭）
             let mut next_idx = idx + 1;
             while next_idx < tokens.len()
                 && matches!(tokens[next_idx].as_str(), "a" | "an" | "the")
@@ -1302,7 +1645,7 @@ fn build_style_sentences(
                 next_idx += 1;
             }
 
-            let mut obj_word: Option<String> = None;
+            let mut obj_dual: Option<(String, String)> = None;
             if next_idx < tokens.len() {
                 let next_tok = tokens[next_idx].as_str();
                 let is_preposition_or_time = matches!(
@@ -1319,13 +1662,8 @@ fn build_style_sentences(
                         | "every"
                 );
                 if !is_preposition_or_time {
-                    if let Some((c_noun, w_noun)) = lookup_builtin_noun(next_tok) {
-                        obj_word = Some(if is_written { w_noun } else { c_noun }.to_string());
-                        idx = next_idx + 1;
-                    } else if let Some(db_word) =
-                        query_english_dict_word(conn, next_tok, is_written)
-                    {
-                        obj_word = Some(db_word);
+                    if let Some(pair) = query_english_dict_dual(conn, next_tok) {
+                        obj_dual = Some(pair);
                         idx = next_idx + 1;
                     } else {
                         idx += 1;
@@ -1337,63 +1675,42 @@ fn build_style_sentences(
                 idx += 1;
             }
 
-            let default_obj = if is_written {
-                vspec.default_obj_written
-            } else {
-                vspec.default_obj_colloquial
-            };
-            let effective_obj = obj_word.as_deref().or(default_obj);
+            let eff_col_obj = obj_dual
+                .as_ref()
+                .map(|p| p.0.as_str())
+                .or(vspec.default_obj_colloquial);
+            let eff_writ_obj = obj_dual
+                .as_ref()
+                .map(|p| p.1.as_str())
+                .or(vspec.default_obj_written);
 
             if vspec.is_prog || has_progressive_be {
-                actions.push(format_progressive_action(
-                    verb_str,
-                    effective_obj,
-                    is_written,
+                parsed.actions.push((
+                    format_progressive_action(vspec.colloquial, eff_col_obj, false),
+                    format_progressive_action(vspec.written, eff_writ_obj, true),
                 ));
             } else {
-                let combined = match effective_obj {
-                    Some(o) => format!("{verb_str}{o}"),
-                    None => verb_str.to_string(),
+                let col = match eff_col_obj {
+                    Some(o) => format!("{}{}", vspec.colloquial, o),
+                    None => vspec.colloquial.to_string(),
                 };
-                actions.push(vec![combined]);
+                let writ = match eff_writ_obj {
+                    Some(o) => format!("{}{}", vspec.written, o),
+                    None => vspec.written.to_string(),
+                };
+                parsed.actions.push((vec![col], vec![writ]));
             }
             continue;
         }
 
-        // 4. 退回查詢內建名詞或 SQLite `english_dict` 單字
-        if let Some((c_noun, w_noun)) = lookup_builtin_noun(tok) {
-            actions.push(vec![if is_written { w_noun } else { c_noun }.to_string()]);
-        } else if let Some(db_word) = query_english_dict_word(conn, tok, is_written) {
-            actions.push(vec![db_word]);
+        // 5. 退回查詢內建名詞或 SQLite `english_dict`（含詞形還原）
+        if let Some((col, writ)) = query_english_dict_dual(conn, tok) {
+            parsed.actions.push((vec![col], vec![writ]));
         }
         idx += 1;
     }
 
-    // 若整句帶有過去式標記（如 yesterday / already / went / ate），為第一個動詞片語補上「咗」/「了」
-    if has_past {
-        if let Some(first_action) = actions.first_mut() {
-            for act in first_action.iter_mut() {
-                *act = inject_past_marker(act, is_written);
-            }
-        }
-    }
-
-    // 依道地廣東話語序組裝：
-    // [Subject] + [Time] + [Negation/Aux] + [With] + [Transport] + [Place] + [Action]
-    let mut ordered_slots: Vec<Vec<String>> = Vec::new();
-    ordered_slots.extend(subjects);
-    ordered_slots.extend(times);
-    ordered_slots.extend(neg_auxs);
-    ordered_slots.extend(with_mods);
-    ordered_slots.extend(transport_mods);
-    ordered_slots.extend(place_mods);
-    ordered_slots.extend(actions);
-
-    if ordered_slots.is_empty() {
-        return Vec::new();
-    }
-
-    combine_slots(&ordered_slots, 6)
+    parsed
 }
 
 impl EnSentenceTranslator {
@@ -1402,7 +1719,7 @@ impl EnSentenceTranslator {
         Self::translate_en_sentence_with_conn(input, mode, None)
     }
 
-    /// 翻譯英文整句為廣東話候選詞清單（可選擇性提供 `cpime_dict.db` 連線供一般動詞/受詞查詢 `english_dict`）
+    /// 翻譯英文整句為廣東話候選詞清單（單次解析產出結構化槽位，再雙語體渲染）
     pub fn translate_en_sentence_with_conn(
         input: &str,
         mode: OutputMode,
@@ -1431,10 +1748,11 @@ impl EnSentenceTranslator {
             }
         }
 
-        // 2. 若未命中整句寒暄，執行槽位解析與廣東話語序重組
+        // 2. 若未命中整句寒暄，單次解析槽位結構後分別渲染口語與書面語
         if colloquial_list.is_empty() && written_list.is_empty() {
-            colloquial_list = build_style_sentences(&tokens, conn, false);
-            written_list = build_style_sentences(&tokens, conn, true);
+            let parsed = parse_slots(&tokens, conn);
+            colloquial_list = parsed.render(false);
+            written_list = parsed.render(true);
         }
 
         let (primary_list, secondary_list) = match mode {
@@ -1472,7 +1790,6 @@ impl EnSentenceTranslator {
             }
         }
 
-        // 將原始英文保留在候選清單後方（方便使用者隨時保留英文原句）
         if !display_original.is_empty() && seen.insert(display_original.clone()) {
             results.push(Candidate {
                 word: display_original.clone(),

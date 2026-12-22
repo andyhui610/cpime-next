@@ -205,6 +205,32 @@ def get_english_seed_data() -> list[tuple[str, str, int, int]]:
     return raw_entries
 
 
+COLLOQUIAL_CANTONESE_WORDS = {
+    "嘅", "喺", "係", "唔", "咗", "啲", "𨋢", "𥄫", "㗎", "咩", "嘢", "佢", "哋",
+    "我哋", "你哋", "佢哋", "乜嘢", "點解", "邊度", "幾時", "而家", "聽日", "尋日",
+    "朝早", "晏晝", "唔該", "對唔住", "冇問題", "返工", "放工", "買嘢", "睇戲",
+    "鍾意", "屋企", "銀包", "埋單", "幫手", "傾偈", "食晏", "喺度", "嗎",
+}
+
+SYSTEM_BIGRAM_SEEDS = [
+    ("我", "今日", 450),
+    ("今日", "去", 550),
+    ("聽日", "去", 500),
+    ("尋日", "去", 450),
+    ("而家", "去", 450),
+    ("去", "香港", 550),
+    ("去", "屋企", 500),
+    ("去", "返工", 500),
+    ("去", "行街", 450),
+    ("去", "飲茶", 450),
+    ("你好", "嗎", 500),
+    ("我", "唔", 400),
+    ("唔", "去", 450),
+    ("食", "飯", 500),
+    ("食", "晏", 450),
+]
+
+
 def build_seed_database(db_path: Path) -> None:
     """建立並寫入 cpime_dict.db SQLite 資料庫"""
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -214,12 +240,12 @@ def build_seed_database(db_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
         cursor = conn.cursor()
-        # 設定 UTF-8 與效能最佳化
+        # 設定 UTF-8 與寫入效能最佳化
         cursor.execute("PRAGMA encoding = 'UTF-8';")
-        cursor.execute("PRAGMA journal_mode = WAL;")
-        cursor.execute("PRAGMA synchronous = NORMAL;")
+        cursor.execute("PRAGMA journal_mode = MEMORY;")
+        cursor.execute("PRAGMA synchronous = OFF;")
 
-        # 建立 cantonese_dict 資料表
+        # 建立 cantonese_dict 資料表（含 is_colloquial 口語標記）
         cursor.execute(
             """
             CREATE TABLE cantonese_dict (
@@ -228,6 +254,7 @@ def build_seed_database(db_path: Path) -> None:
                 toneless TEXT NOT NULL,
                 abbr TEXT NOT NULL,
                 weight INTEGER NOT NULL,
+                is_colloquial INTEGER DEFAULT 0,
                 PRIMARY KEY (zh_word, jyutping_toned)
             );
             """
@@ -246,14 +273,33 @@ def build_seed_database(db_path: Path) -> None:
             """
         )
 
+        # 建立靜態系統 Bigram 轉移加權表
+        cursor.execute(
+            """
+            CREATE TABLE system_bigrams (
+                prev_word TEXT NOT NULL,
+                next_word TEXT NOT NULL,
+                bonus INTEGER NOT NULL,
+                PRIMARY KEY (prev_word, next_word)
+            );
+            """
+        )
+
         canto_data = [
-            (w, toned, toneless, abbr, freq)
+            (
+                w,
+                toned,
+                toneless,
+                abbr,
+                freq,
+                1 if (w in COLLOQUIAL_CANTONESE_WORDS or any(ch in COLLOQUIAL_CANTONESE_WORDS for ch in w if ch in "嘅喺唔咗啲𨋢𥄫㗎咩嘢佢哋冇")) else 0,
+            )
             for (w, toneless, toned, abbr, freq) in get_Cantonese_seed_data()
         ]
         cursor.executemany(
             """
-            INSERT INTO cantonese_dict (zh_word, jyutping_toned, toneless, abbr, weight)
-            VALUES (?, ?, ?, ?, ?);
+            INSERT INTO cantonese_dict (zh_word, jyutping_toned, toneless, abbr, weight, is_colloquial)
+            VALUES (?, ?, ?, ?, ?, ?);
             """,
             canto_data,
         )
@@ -270,6 +316,14 @@ def build_seed_database(db_path: Path) -> None:
             eng_data,
         )
 
+        cursor.executemany(
+            """
+            INSERT INTO system_bigrams (prev_word, next_word, bonus)
+            VALUES (?, ?, ?);
+            """,
+            SYSTEM_BIGRAM_SEEDS,
+        )
+
         # 建立索引以確保單次查詢 < 1ms
         cursor.execute(
             "CREATE INDEX idx_yue_toneless ON cantonese_dict(toneless, weight DESC);"
@@ -282,10 +336,15 @@ def build_seed_database(db_path: Path) -> None:
         )
 
         conn.commit()
+        # 切回 DELETE 模式並執行 ANALYZE + VACUUM，避免 immutable=1 開啟殘留 WAL 狀態的資料庫
+        cursor.execute("PRAGMA journal_mode = DELETE;")
+        cursor.execute("ANALYZE;")
+        cursor.execute("VACUUM;")
         print(
             f"[OK] 成功建立種子資料庫：{db_path}\n"
             f"     - cantonese_dict 收錄筆數：{len(canto_data)} 筆\n"
-            f"     - english_dict 收錄筆數：{len(eng_data)} 筆"
+            f"     - english_dict 收錄筆數：{len(eng_data)} 筆\n"
+            f"     - system_bigrams 收錄筆數：{len(SYSTEM_BIGRAM_SEEDS)} 筆"
         )
     finally:
         conn.close()

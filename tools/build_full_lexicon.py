@@ -5,6 +5,9 @@ CPIME-Next 完整雙軌詞庫編譯器 (rime-cantonese + ECDICT -> cpime_dict.db
 """
 
 import csv
+import hashlib
+import math
+import os
 import re
 import sqlite3
 import subprocess
@@ -19,7 +22,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-# 1. 路徑與資料源設定
+# 1. 路徑與資料源設定（支援環境變數覆寫上游鎖定版本）
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "cache"
 RIME_DIR = CACHE_DIR / "rime-cantonese"
@@ -27,9 +30,19 @@ ECDICT_CSV = CACHE_DIR / "ecdict.csv"
 DB_PATH = BASE_DIR.parent / "core" / "assets" / "cpime_dict.db"
 
 RIME_REPO_URL = "https://github.com/rime/rime-cantonese.git"
+RIME_PINNED_REF = os.environ.get("CPIME_RIME_COMMIT", "").strip()
 ECDICT_URL = "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv"
+ECDICT_EXPECTED_SHA256 = os.environ.get("CPIME_ECDICT_SHA256", "").strip().lower()
 
 cc = OpenCC("s2hk")
+
+# 香港道地口語字元與詞彙標記集合（供書面語模式降權使用）
+COLLOQUIAL_CHARS = set("嘅喺唔咗啲𨋢𥄫㗎咩嘢佢哋冇喺啩咩咁")
+COLLOQUIAL_WORDS = {
+    "係", "聽日", "尋日", "琴日", "而家", "依家", "晏晝", "朝早", "返工", "放工",
+    "屋企", "銀包", "埋單", "傾偈", "食晏", "睇戲", "行街", "鍾意", "唔該", "對唔住",
+    "點解", "邊度", "邊個", "幾時", "乜嘢", "喺度", "嗎", "啩", "喎", "囉", "啫",
+}
 
 # 2. 廣東話核心高頻字詞保底權重 (確保最常用口語與單字永遠排在第一頁最前面)
 CORE_CANTONESE_BOOST = {
@@ -152,6 +165,31 @@ HK_COLLOQUIAL_OVERRIDES = {
     "look": [("睇", 1, 10000), ("𥄫", 1, 9800), ("看", 0, 9950)],
 }
 
+SYSTEM_BIGRAM_SEEDS = [
+    ("我", "今日", 450),
+    ("今日", "去", 550),
+    ("聽日", "去", 500),
+    ("尋日", "去", 450),
+    ("而家", "去", 450),
+    ("去", "香港", 550),
+    ("去", "屋企", 500),
+    ("去", "返工", 500),
+    ("去", "行街", 450),
+    ("去", "飲茶", 450),
+    ("你好", "嗎", 500),
+    ("我", "唔", 400),
+    ("唔", "去", 450),
+    ("食", "飯", 500),
+    ("食", "晏", 450),
+    ("食", "嘢", 450),
+    ("飲", "茶", 450),
+    ("睇", "戲", 450),
+    ("返", "屋企", 500),
+    ("搭", "巴士", 500),
+    ("搭", "地鐵", 500),
+    ("搭", "的士", 450),
+]
+
 # 正規表達式工具
 TONE_DIGIT_RE = re.compile(r"[1-6]")
 VALID_JYUTPING_RE = re.compile(r"^[a-z1-6\s]+$")
@@ -164,9 +202,20 @@ SPLIT_DELIM_RE = re.compile(r"[,，;；/、]+")
 PURE_ALPHA_RE = re.compile(r"^[a-z]{2,20}$")
 CJK_ONLY_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]+$")
 
+STOP_TRANSLATION_FRAGMENTS = (
+    "某人", "某物", "之複數", "過去式", "分詞", "過去分詞", "現在分詞",
+    "之复数", "过去式", "分词", "过去分词", "现在分词",
+)
+
+
+def is_colloquial_cantonese(zh_word: str) -> int:
+    if zh_word in COLLOQUIAL_WORDS or any(ch in COLLOQUIAL_CHARS for ch in zh_word):
+        return 1
+    return 0
+
 
 def ensure_sources_downloaded():
-    """下載 rime-cantonese 與 ECDICT 至本地快取"""
+    """下載 rime-cantonese 與 ECDICT 至本地快取（支援固定 commit / SHA-256 校驗）"""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     if not RIME_DIR.exists():
@@ -175,8 +224,26 @@ def ensure_sources_downloaded():
             ["git", "clone", "--depth", "1", RIME_REPO_URL, str(RIME_DIR)],
             check=True,
         )
+        if RIME_PINNED_REF:
+            subprocess.run(
+                ["git", "-C", str(RIME_DIR), "fetch", "--depth", "1", "origin", RIME_PINNED_REF],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(RIME_DIR), "checkout", RIME_PINNED_REF],
+                check=True,
+            )
     else:
         print(f"[*] 發現本地 rime-cantonese 快取: {RIME_DIR}")
+
+    try:
+        rev = subprocess.check_output(
+            ["git", "-C", str(RIME_DIR), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+        print(f"[*] rime-cantonese 版本 SHA: {rev}")
+    except Exception:
+        pass
 
     if not ECDICT_CSV.exists():
         print("[*] 正在下載 ECDICT 英漢詞庫 (約 60MB)...")
@@ -184,66 +251,101 @@ def ensure_sources_downloaded():
     else:
         print(f"[*] 發現本地 ECDICT 快取: {ECDICT_CSV}")
 
+    if ECDICT_EXPECTED_SHA256:
+        h = hashlib.sha256()
+        with open(ECDICT_CSV, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        actual = h.hexdigest().lower()
+        if actual != ECDICT_EXPECTED_SHA256:
+            raise RuntimeError(
+                f"ECDICT SHA-256 校驗失敗：預期 {ECDICT_EXPECTED_SHA256}，實得 {actual}"
+            )
 
-def normalize_rime_weight(raw_weight: str, word_len: int, zh_word: str = "") -> int:
+
+def load_essay_frequencies() -> dict[str, int]:
+    """讀取 rime-cantonese/essay-cantonese.txt 語料詞頻表，供無權重多字詞分層排序"""
+    essay_path = RIME_DIR / "essay-cantonese.txt"
+    freq_map: dict[str, int] = {}
+    if not essay_path.exists():
+        return freq_map
+    with open(essay_path, mode="r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split("\t")
+            if len(parts) >= 2:
+                word = parts[0].strip()
+                try:
+                    val = int(float(parts[1]))
+                except ValueError:
+                    continue
+                if word and val > freq_map.get(word, 0):
+                    freq_map[word] = val
+    print(f"[*] 已載入 essay-cantonese 詞頻參考：{len(freq_map):,} 筆")
+    return freq_map
+
+
+def normalize_rime_weight(
+    raw_weight: str,
+    word_len: int,
+    zh_word: str = "",
+    essay_freq: int = 0,
+) -> int:
     """
-    將 Rime 詞庫中的多樣化權重（百分比 50%、整數詞頻、或空白無權重）
-    統一正規化為 1000 ~ 9000 的整數分數
+    將 Rime 詞庫中的多樣化權重（百分比、整數詞頻、或無權重多字詞）
+    透過連續對數曲線正規化為 2000 ~ 9000 的整數分數，保留真實詞頻細緻梯度。
     """
     raw_weight = raw_weight.strip()
-    if not raw_weight:
-        # 雙字與三字常用詞在 rime-cantonese 常省略權重，給予合理基礎分
-        if word_len == 1:
-            # 區分基本漢字區 (U+4E00..U+9FFF) 與 CJK 擴展罕用字 (如 Ext-A U+3400..U+4DBF)
-            if zh_word and 0x4E00 <= ord(zh_word[0]) <= 0x9FFF:
-                return 4500
-            return 2500
-        elif word_len == 2:
-            return 6200
-        elif word_len == 3:
-            return 5800
-        else:
-            return 5200
-
     if raw_weight.endswith("%"):
         try:
             pct = float(raw_weight[:-1])
             if pct <= 0:
-                return 0  # 0% 代表罕用異讀音，過濾或降權
+                return 0
             return int(4000 + (min(pct, 100.0) / 100.0) * 4500)
         except ValueError:
             return 4000
 
-    try:
-        val = float(raw_weight)
-        if val <= 0:
-            return 0
-        # 將原始頻率對數或分段映射至 2000 ~ 8800
-        if val >= 50000:
-            return 8800
-        elif val >= 10000:
-            return 8000
-        elif val >= 1000:
-            return 7000
-        elif val >= 100:
-            return 5500
-        else:
-            return 3500
-    except ValueError:
-        return 4500
+    val: float | None = None
+    if raw_weight:
+        try:
+            parsed = float(raw_weight)
+            if parsed <= 0:
+                return 0
+            val = parsed
+        except ValueError:
+            val = None
+    elif essay_freq > 0:
+        val = float(essay_freq)
+
+    if val is not None:
+        # 連續對數映射：log10(1)=0 -> ~2400，log10(1e6)=6 -> ~8900
+        log_val = math.log10(val + 1.0)
+        score = int(2400 + min(log_val, 6.0) / 6.0 * 6500)
+        return max(2000, min(8900, score))
+
+    # 無明確權重且無語料紀錄時依字長與基本漢字區給合理基準分
+    if word_len == 1:
+        if zh_word and 0x4E00 <= ord(zh_word[0]) <= 0x9FFF:
+            return 4500
+        return 2500
+    elif word_len == 2:
+        return 6200
+    elif word_len == 3:
+        return 5800
+    else:
+        return 5200
 
 
 def parse_rime_cantonese() -> dict:
     """
     解析 rime-cantonese 目錄下所有 *.dict.yaml 檔案
-    回傳 {(zh_word, jyutping_toned): (toneless, abbr, weight)}
+    回傳 {(zh_word, jyutping_toned): (toneless, abbr, weight, is_colloquial)}
     """
     cantonese_records = {}
     yaml_files = sorted(RIME_DIR.glob("*.dict.yaml"))
+    essay_freqs = load_essay_frequencies()
 
     print(f"[*] 找到 {len(yaml_files)} 個 Rime 粵語詞庫檔案，開始解析...")
     for yaml_file in yaml_files:
-        # 跳過符號表或純異體字映射表
         if "symbols" in yaml_file.name or "maps" in yaml_file.name:
             continue
 
@@ -267,20 +369,19 @@ def parse_rime_cantonese() -> dict:
                 jyutping_toned = parts[1].strip().lower()
                 raw_weight = parts[2].strip() if len(parts) >= 3 else ""
 
-                if not zh_word or not VALID_JYUTPING_RE.match(jyutping_toned):
+                # 編譯期即過濾純 ASCII 條目與不合法拼音，縮減詞庫體積與查詢噪點
+                if not zh_word or zh_word.isascii() or not VALID_JYUTPING_RE.match(jyutping_toned):
                     continue
 
-                # 排除「食晏」零聲母俗標 sik6 aan3，保留正音 sik6 ngaan3 供核心引擎懶音容錯推導
                 if zh_word == "食晏" and jyutping_toned == "sik6 aan3":
                     continue
 
-                # 計算正規化權重
                 char_count = len(zh_word)
-                weight = normalize_rime_weight(raw_weight, char_count, zh_word)
+                essay_freq = essay_freqs.get(zh_word, 0)
+                weight = normalize_rime_weight(raw_weight, char_count, zh_word, essay_freq)
                 if weight == 0:
                     continue
 
-                # 提取無聲調全拼 (例如 "gam1 jat6" -> "gamjat")
                 syllables = jyutping_toned.split()
                 clean_syllables = [TONE_DIGIT_RE.sub("", s) for s in syllables]
                 clean_syllables = [s for s in clean_syllables if s]
@@ -288,26 +389,27 @@ def parse_rime_cantonese() -> dict:
                     continue
 
                 toneless = "".join(clean_syllables)
-                # 提取首字母簡拼 (例如 "gam1 jat6" -> "gj")
                 abbr = "".join(s[0] for s in clean_syllables)
+                is_colloq = is_colloquial_cantonese(zh_word)
 
                 key = (zh_word, jyutping_toned)
                 if key not in cantonese_records or weight > cantonese_records[key][2]:
-                    cantonese_records[key] = (toneless, abbr, weight)
+                    cantonese_records[key] = (toneless, abbr, weight, is_colloq)
 
     # 覆蓋核心高頻字詞保底權重
     for (zh_word, jyutping_toned), boost_weight in CORE_CANTONESE_BOOST.items():
         syllables = [TONE_DIGIT_RE.sub("", s) for s in jyutping_toned.split()]
         toneless = "".join(syllables)
         abbr = "".join(s[0] for s in syllables)
-        cantonese_records[(zh_word, jyutping_toned)] = (toneless, abbr, boost_weight)
+        is_colloq = is_colloquial_cantonese(zh_word)
+        cantonese_records[(zh_word, jyutping_toned)] = (toneless, abbr, boost_weight, is_colloq)
 
     print(f"[+] Rime 粵語詞庫解析完成，共 {len(cantonese_records):,} 條有效詞條。")
     return cantonese_records
 
 
 def clean_en_translation(raw_trans: str) -> list[str]:
-    """清洗 ECDICT 中文釋義並轉為香港繁體"""
+    """清洗 ECDICT 中文釋義並轉為香港繁體（先簡轉繁再過濾文法停用詞）"""
     if not raw_trans:
         return []
     candidates = []
@@ -320,11 +422,13 @@ def clean_en_translation(raw_trans: str) -> list[str]:
         line = BRACKET_RE.sub("", line)
         for part in SPLIT_DELIM_RE.split(line):
             word = part.strip()
-            if word.endswith("的") and len(word) > 2:
+            if not word:
                 continue
-            if any(stop in word for stop in ("某人", "某物", "之複數", "過去式", "分詞")):
+            hk_word = cc.convert(word).strip()
+            if hk_word.endswith("的") and len(hk_word) > 2:
                 continue
-            hk_word = cc.convert(word)
+            if any(stop in hk_word or stop in word for stop in STOP_TRANSLATION_FRAGMENTS):
+                continue
             if 1 <= len(hk_word) <= 6 and CJK_ONLY_RE.match(hk_word):
                 if hk_word not in candidates:
                     candidates.append(hk_word)
@@ -375,7 +479,7 @@ def parse_ecdict() -> dict:
 
 
 def compile_sqlite(cantonese_records: dict, en_records: dict):
-    """將粵語詞庫與英漢詞庫寫入同一個 SQLite 並建立高速索引"""
+    """將粵語詞庫、英漢詞庫與系統 Bigram 寫入同一個 SQLite 並建立高速索引"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if DB_PATH.exists():
         DB_PATH.unlink()
@@ -385,7 +489,7 @@ def compile_sqlite(cantonese_records: dict, en_records: dict):
     cursor.execute("PRAGMA synchronous = OFF;")
     cursor.execute("PRAGMA journal_mode = MEMORY;")
 
-    # 1. 建立廣東話詞庫表
+    # 1. 建立廣東話詞庫表（含 is_colloquial 口語標記）
     cursor.execute("DROP TABLE IF EXISTS cantonese_dict;")
     cursor.execute("""
         CREATE TABLE cantonese_dict (
@@ -394,16 +498,17 @@ def compile_sqlite(cantonese_records: dict, en_records: dict):
             toneless TEXT NOT NULL,
             abbr TEXT NOT NULL,
             weight INTEGER NOT NULL,
+            is_colloquial INTEGER DEFAULT 0,
             PRIMARY KEY (zh_word, jyutping_toned)
         );
     """)
 
     cantonese_batch = [
-        (zh, toned, toneless, abbr, w)
-        for (zh, toned), (toneless, abbr, w) in cantonese_records.items()
+        (zh, toned, toneless, abbr, w, is_colloq)
+        for (zh, toned), (toneless, abbr, w, is_colloq) in cantonese_records.items()
     ]
     cursor.executemany(
-        "INSERT INTO cantonese_dict (zh_word, jyutping_toned, toneless, abbr, weight) VALUES (?, ?, ?, ?, ?);",
+        "INSERT INTO cantonese_dict (zh_word, jyutping_toned, toneless, abbr, weight, is_colloquial) VALUES (?, ?, ?, ?, ?, ?);",
         cantonese_batch,
     )
 
@@ -428,7 +533,22 @@ def compile_sqlite(cantonese_records: dict, en_records: dict):
         en_batch,
     )
 
-    # 3. 建立 B-Tree 複合索引與統計優化
+    # 3. 建立系統靜態 Bigram 轉移加權表
+    cursor.execute("DROP TABLE IF EXISTS system_bigrams;")
+    cursor.execute("""
+        CREATE TABLE system_bigrams (
+            prev_word TEXT NOT NULL,
+            next_word TEXT NOT NULL,
+            bonus INTEGER NOT NULL,
+            PRIMARY KEY (prev_word, next_word)
+        );
+    """)
+    cursor.executemany(
+        "INSERT INTO system_bigrams (prev_word, next_word, bonus) VALUES (?, ?, ?);",
+        SYSTEM_BIGRAM_SEEDS,
+    )
+
+    # 4. 建立 B-Tree 複合索引與統計優化
     print("[*] 正在建立高速 B-Tree 索引並執行 VACUUM 壓縮...")
     cursor.execute("CREATE INDEX idx_yue_toneless ON cantonese_dict (toneless, weight DESC);")
     cursor.execute("CREATE INDEX idx_yue_abbr ON cantonese_dict (abbr, weight DESC);")

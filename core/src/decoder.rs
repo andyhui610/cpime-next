@@ -1,25 +1,26 @@
 //! CPIME-Next DAG 詞圖與 Viterbi 整句連打解碼器 (`decoder.rs`)
 //!
-//! 實作 `GEMINI.md` 第 8 節及第 10 節規範之「兩層式混合 DAG 詞圖建構 + 簡拼錨點檢索 + Viterbi 動態規劃 + 步進式部分選字前綴提取」：
-//! 1. 根據區間 `[i..j]` 音節型態分流查詢：
-//!    - 情況 A（全為 `Full`）：批次 SQL (`WHERE toneless IN (...)`) 查詢 `idx_yue_toneless`、`user_unigrams` 與書面語映射表。
+//! 實作 `GEMINI.md` 第 8 節及第 10 節規範之「兩層式混合 DAG 詞圖建構 + 簡拼錨點檢索 + Top-K Beam Viterbi 動態規劃 + 步進式部分選字前綴提取」：
+//! 1. 支援多路徑 `SyllableDag`（Character-Offset DAG，解決 `ng`/`n+g`、`m` 獨立成音節與切分歧義）與既有 `SyllableSpan` 序列。
+//! 2. 根據區間音節型態分流查詢：
+//!    - 情況 A（全為 `Full`）：快取索引 `WHERE toneless = ?1 ORDER BY weight DESC LIMIT 8` 查詢 `idx_yue_toneless`、`user_unigrams` 與書面語映射表。
 //!    - 情況 B（全為 `Abbr` 且跨度 >= 2）：以 `abbr_key` 查詢 `cantonese_dict` 與 `user_unigrams`（支援純簡拼 `"ng"` 歧義展開）。
-//!    - 情況 C（`Full` + `Abbr` 混合）：以 `idx_yue_abbr` 撈取前 50 筆候選詞後，於記憶體核對 `Full` 音節位置之無聲調拼音（含模糊音容錯）。
+//!    - 情況 C（`Full` + `Abbr` 混合）：以 `idx_yue_abbr` 撈取前 50 筆候選詞後，於記憶體核對 `Full` 音節位置之無聲調拼音（含可配置模糊音容錯）。
 //!    - 情況 D（單一 `Abbr`）：查詢 `WHERE abbr = ? AND length(zh_word) = 1` 最高頻單字作為單字節點保底。
-//! 2. 套用邊權重公式：
-//!    `edge_score = word_weight + user_boost + (full_count * 1200) + (abbr_count * 300) + ((j - i)^2 * 3500) - 2000`
-//!    並在命中 `user_bigrams` 時額外加上 `+6000` 轉移加分。
-//! 3. 同步產出從第 0 個音節開始的開頭前綴候選詞（含 `consumed_chars`），供前端「剝洋蔥式」部分選字上屏。
+//! 3. 套用邊權重公式與動態時間衰減 `latest_bonus`，並整合 `user_bigrams` 與選用靜態 `system_bigrams` 轉移加分。
+//! 4. 同步產出從起點開始的前綴候選詞（含 `consumed_chars`）與最佳路徑分段 `segments`，供「剝洋蔥式」部分選字與整句分段學習使用。
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, Connection};
 
 use crate::engine::{
-    written_cantonese_mapping, Candidate, CandidateSource, OutputMode,
+    compute_latest_bonus, written_cantonese_mapping, Candidate, CandidateSource, OutputMode,
 };
-use crate::phonetics::{expand_phonetic_queries, SyllableKind, SyllableSpan};
-use crate::user_dict::{UserDict, UserUnigramEntry};
+use crate::phonetics::{
+    expand_phonetic_queries_with_config, FuzzyConfig, SyllableDag, SyllableKind, SyllableSpan,
+};
+use crate::user_dict::{current_unix_micros, UserDict, UserUnigramEntry};
 
 /// 單一詞圖邊的最大音節跨度
 const MAX_LATTICE_SPAN: usize = 6;
@@ -27,8 +28,13 @@ const MAX_LATTICE_SPAN: usize = 6;
 /// 每個音節跨度區間最多保留的候選詞數量
 const TOP_K_PER_SPAN: usize = 5;
 
+/// Viterbi 動態規劃每個節點保留的 Beam 寬度
+const BEAM_WIDTH: usize = 8;
+
+/// 每個起點字元在 Syllable DAG 中展開的最多音節路徑上限，防止極端長輸入產生組合爆炸
+const MAX_DAG_PATHS_PER_START: usize = 64;
+
 /// 3 音節以上純簡拼與混合簡拼區間只保留高頻詞條的最低權重門檻
-/// （避免如「今日好焗 `5200`」或「機緣巧合 `5200`」這類長詞靠跨度平方加分壓過「今日 `10000` + 香港 `10000`」）
 const ABBR_LONG_SPAN_MIN_WEIGHT: i32 = 8_000;
 
 /// 區間型態分類
@@ -43,6 +49,9 @@ enum SpanMode {
 /// 詞圖區間查詢摘要
 #[derive(Debug, Clone)]
 struct SpanDescriptor {
+    start_char: usize,
+    end_char: usize,
+    end_byte: usize,
     mode: SpanMode,
     /// 供 `user_bigrams` 與 `written_cantonese_mapping` 使用的查詢碼（全拼為 `toneless_key`，其餘為 `abbr_key`）
     lookup_key: String,
@@ -52,6 +61,9 @@ struct SpanDescriptor {
     abbr_key: String,
     full_count: i64,
     abbr_count: i64,
+    span_len: usize,
+    /// 在 `SyllableDag` 模式下為原始音節跨度；供 `Hybrid` 驗證 `Full` 錨點
+    spans: Vec<SyllableSpan>,
 }
 
 /// 詞圖有向邊中的單一候選詞條
@@ -75,6 +87,8 @@ pub struct DecodedSentence {
     pub total_score: i32,
     /// 最佳路徑是否只由單一整個詞條 `[0..N]` 構成
     pub is_single_whole_word: bool,
+    /// 最佳路徑中的分段詞彙 `(zh_word, matched_code)`，供整句上屏後分段學習 Unigram / Bigram
+    pub segments: Vec<(String, String)>,
     /// 從第 0 個音節開始的前綴候選詞清單（已依跨度與分數排序，含 `consumed_chars`）
     pub prefix_candidates: Vec<Candidate>,
 }
@@ -83,7 +97,7 @@ pub struct DecodedSentence {
 pub struct SentenceDecoder;
 
 impl SentenceDecoder {
-    /// 根據已切分之音節序列 `syllables`（長度 $N \ge 2$）建構詞圖並執行 Viterbi 解碼
+    /// 根據已切分之音節序列 `syllables`（長度 $N \ge 2$）建構詞圖並執行 Viterbi 解碼（預設全開模糊音）
     pub fn decode(
         conn: &Connection,
         user_dict: &UserDict,
@@ -92,13 +106,240 @@ impl SentenceDecoder {
         raw_input: &str,
         syllables: &[SyllableSpan],
     ) -> Option<DecodedSentence> {
+        Self::decode_with_config(
+            conn,
+            user_dict,
+            output_mode,
+            last_committed_word,
+            raw_input,
+            syllables,
+            &FuzzyConfig::default(),
+        )
+    }
+
+    /// 根據已切分之音節序列 `syllables` 與指定 `FuzzyConfig` 建構詞圖並執行 Viterbi 解碼
+    pub fn decode_with_config(
+        conn: &Connection,
+        user_dict: &UserDict,
+        output_mode: OutputMode,
+        last_committed_word: Option<&str>,
+        raw_input: &str,
+        syllables: &[SyllableSpan],
+        fuzzy_config: &FuzzyConfig,
+    ) -> Option<DecodedSentence> {
         let n = syllables.len();
         if n < 2 {
             return None;
         }
 
-        // 1. 分類所有合法跨度 [i..j] (1 <= j - i <= min(6, N))，並收集批次 SQL 所需的查詢鍵
-        let mut span_descs: Vec<Vec<Option<SpanDescriptor>>> = vec![vec![None; n + 1]; n];
+        let mut descs = Vec::new();
+        for i in 0..n {
+            let max_j = (i + MAX_LATTICE_SPAN).min(n);
+            for j in (i + 1)..=max_j {
+                let slice = &syllables[i..j];
+                let end_byte = syllables[j - 1].end_byte;
+                descs.push(Self::build_descriptor(i, j, end_byte, slice));
+            }
+        }
+
+        Self::decode_descriptors(
+            conn,
+            user_dict,
+            output_mode,
+            last_committed_word,
+            raw_input,
+            n,
+            descs,
+            fuzzy_config,
+        )
+    }
+
+    /// 根據 Character-Offset Syllable DAG 建構詞圖並執行 Top-K Beam Viterbi 解碼
+    pub fn decode_dag(
+        conn: &Connection,
+        user_dict: &UserDict,
+        output_mode: OutputMode,
+        last_committed_word: Option<&str>,
+        raw_input: &str,
+        dag: &SyllableDag,
+        fuzzy_config: &FuzzyConfig,
+    ) -> Option<DecodedSentence> {
+        let n = dag.len;
+        if n < 2 {
+            return None;
+        }
+
+        // 由每個字元起點出發進行有界 DFS，收集所有長度 <= MAX_LATTICE_SPAN 的音節路徑區間
+        let mut descs: Vec<SpanDescriptor> = Vec::new();
+        let mut dedup: HashSet<(usize, usize, String, bool)> = HashSet::new();
+
+        for start in 0..n {
+            let mut stack: Vec<SyllableSpan> = Vec::with_capacity(MAX_LATTICE_SPAN);
+            let mut emitted_from_start = 0usize;
+            Self::collect_dag_paths(
+                dag,
+                start,
+                start,
+                &mut stack,
+                &mut descs,
+                &mut dedup,
+                &mut emitted_from_start,
+            );
+        }
+
+        Self::decode_descriptors(
+            conn,
+            user_dict,
+            output_mode,
+            last_committed_word,
+            raw_input,
+            n,
+            descs,
+            fuzzy_config,
+        )
+    }
+
+    fn collect_dag_paths(
+        dag: &SyllableDag,
+        origin_char: usize,
+        cur_char: usize,
+        path: &mut Vec<SyllableSpan>,
+        out: &mut Vec<SpanDescriptor>,
+        dedup: &mut HashSet<(usize, usize, String, bool)>,
+        emitted_count: &mut usize,
+    ) {
+        if path.len() >= MAX_LATTICE_SPAN
+            || cur_char >= dag.len
+            || *emitted_count >= MAX_DAG_PATHS_PER_START
+        {
+            return;
+        }
+
+        for (next_char, span) in &dag.edges[cur_char] {
+            if *emitted_count >= MAX_DAG_PATHS_PER_START {
+                break;
+            }
+            // 禁止將可合併為單一閉音節的 `Full(CV) + Abbr(coda)` 強行拆開（例如 si+k 應為 sik、ma+n 應為 man）
+            if let (Some(prev_span), SyllableKind::Abbr(_)) = (path.last(), &span.kind) {
+                if matches!(prev_span.kind, SyllableKind::Full(_)) {
+                    let prev_start_byte = prev_span.start_byte;
+                    let prev_char_idx = dag
+                        .letters
+                        .iter()
+                        .position(|l| l.0 == prev_start_byte)
+                        .unwrap_or(0);
+                    let combined_slice = &dag.cleaned[prev_char_idx..*next_char];
+                    if crate::phonetics::is_standard_jyutping_syllable(combined_slice) {
+                        continue;
+                    }
+                }
+            }
+            path.push(span.clone());
+            let desc = Self::build_descriptor(origin_char, *next_char, span.end_byte, path);
+            let is_all_full = desc.mode == SpanMode::AllFull;
+            let key = (origin_char, *next_char, desc.lookup_key.clone(), is_all_full);
+            if dedup.insert(key) {
+                out.push(desc);
+                *emitted_count += 1;
+            }
+            Self::collect_dag_paths(
+                dag,
+                origin_char,
+                *next_char,
+                path,
+                out,
+                dedup,
+                emitted_count,
+            );
+            path.pop();
+        }
+    }
+
+    fn build_descriptor(
+        start_char: usize,
+        end_char: usize,
+        end_byte: usize,
+        slice: &[SyllableSpan],
+    ) -> SpanDescriptor {
+        let mut full_count = 0i64;
+        let mut abbr_count = 0i64;
+        let mut abbr_key = String::with_capacity(slice.len());
+
+        for s in slice {
+            abbr_key.push(s.abbr_char);
+            match s.kind {
+                SyllableKind::Full(_) => full_count += 1,
+                SyllableKind::Abbr(_) => abbr_count += 1,
+            }
+        }
+
+        let mode = if abbr_count == 0 {
+            SpanMode::AllFull
+        } else if full_count == 0 {
+            if slice.len() == 1 {
+                SpanMode::SingleAbbr
+            } else {
+                SpanMode::AllAbbrMulti
+            }
+        } else {
+            SpanMode::Hybrid
+        };
+
+        let (lookup_key, alt_full_key) = match mode {
+            SpanMode::AllFull => {
+                let mut code = String::new();
+                let mut alt_code = String::new();
+                let mut has_alt = false;
+                for s in slice {
+                    code.push_str(&s.normalized_jyutping);
+                    if s.normalized_jyutping.len() == 2
+                        && s.normalized_jyutping.ends_with('a')
+                        && !s.normalized_jyutping.ends_with("aa")
+                    {
+                        alt_code.push_str(&s.normalized_jyutping);
+                        alt_code.push('a');
+                        has_alt = true;
+                    } else {
+                        alt_code.push_str(&s.normalized_jyutping);
+                    }
+                }
+                (code, if has_alt { Some(alt_code) } else { None })
+            }
+            SpanMode::AllAbbrMulti | SpanMode::Hybrid => (abbr_key.clone(), None),
+            SpanMode::SingleAbbr => (slice[0].normalized_jyutping.clone(), None),
+        };
+
+        SpanDescriptor {
+            start_char,
+            end_char,
+            end_byte,
+            mode,
+            lookup_key,
+            alt_full_key,
+            abbr_key,
+            full_count,
+            abbr_count,
+            span_len: slice.len(),
+            spans: slice.to_vec(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_descriptors(
+        conn: &Connection,
+        user_dict: &UserDict,
+        output_mode: OutputMode,
+        last_committed_word: Option<&str>,
+        raw_input: &str,
+        node_count: usize,
+        descs: Vec<SpanDescriptor>,
+        fuzzy_config: &FuzzyConfig,
+    ) -> Option<DecodedSentence> {
+        if node_count < 2 || descs.is_empty() {
+            return None;
+        }
+
+        // 1. 收集批次 SQL 查詢鍵
         let mut full_keys: Vec<String> = Vec::new();
         let mut seen_full_keys: HashSet<String> = HashSet::new();
         let mut abbr_keys: Vec<String> = Vec::new();
@@ -108,405 +349,363 @@ impl SentenceDecoder {
         let mut all_user_keys: Vec<String> = Vec::new();
         let mut seen_user_keys: HashSet<String> = HashSet::new();
 
+        let mut push_full_key = |key: &str| {
+            if !key.is_empty() && seen_full_keys.insert(key.to_string()) {
+                full_keys.push(key.to_string());
+            }
+        };
         let mut push_user_key = |key: &str| {
             if !key.is_empty() && seen_user_keys.insert(key.to_string()) {
                 all_user_keys.push(key.to_string());
             }
         };
 
-        for i in 0..n {
-            let max_j = (i + MAX_LATTICE_SPAN).min(n);
-            for j in (i + 1)..=max_j {
-                let slice = &syllables[i..j];
-                let mut full_count = 0i64;
-                let mut abbr_count = 0i64;
-                let mut abbr_key = String::with_capacity(slice.len());
-
-                for s in slice {
-                    abbr_key.push(s.abbr_char);
-                    match s.kind {
-                        SyllableKind::Full(_) => full_count += 1,
-                        SyllableKind::Abbr(_) => abbr_count += 1,
+        for desc in &descs {
+            match desc.mode {
+                SpanMode::AllFull => {
+                    push_full_key(&desc.lookup_key);
+                    push_user_key(&desc.lookup_key);
+                    if let Some(ref alt) = desc.alt_full_key {
+                        push_full_key(alt);
+                        push_user_key(alt);
                     }
                 }
-
-                let mode = if abbr_count == 0 {
-                    SpanMode::AllFull
-                } else if full_count == 0 {
-                    if slice.len() == 1 {
-                        SpanMode::SingleAbbr
-                    } else {
-                        SpanMode::AllAbbrMulti
+                SpanMode::AllAbbrMulti => {
+                    if seen_abbr_keys.insert(desc.abbr_key.clone()) {
+                        abbr_keys.push(desc.abbr_key.clone());
                     }
-                } else {
-                    SpanMode::Hybrid
-                };
-
-                let (lookup_key, alt_full_key) = match mode {
-                    SpanMode::AllFull => {
-                        let mut code = String::new();
-                        let mut alt_code = String::new();
-                        let mut has_alt = false;
-                        for s in slice {
-                            code.push_str(&s.normalized_jyutping);
-                            if s.normalized_jyutping.len() == 2
-                                && s.normalized_jyutping.ends_with('a')
-                                && !s.normalized_jyutping.ends_with("aa")
-                            {
-                                alt_code.push_str(&s.normalized_jyutping);
-                                alt_code.push('a');
-                                has_alt = true;
-                            } else {
-                                alt_code.push_str(&s.normalized_jyutping);
-                            }
+                    push_user_key(&desc.abbr_key);
+                    if desc.span_len == 2 && desc.abbr_key == "ng" {
+                        for extra in ["ng", "ngo"] {
+                            push_full_key(extra);
+                            push_user_key(extra);
                         }
-                        if seen_full_keys.insert(code.clone()) {
-                            full_keys.push(code.clone());
-                        }
-                        push_user_key(&code);
-                        let alt = if has_alt {
-                            if seen_full_keys.insert(alt_code.clone()) {
-                                full_keys.push(alt_code.clone());
-                            }
-                            push_user_key(&alt_code);
-                            Some(alt_code)
-                        } else {
-                            None
-                        };
-                        (code, alt)
                     }
-                    SpanMode::AllAbbrMulti => {
-                        if seen_abbr_keys.insert(abbr_key.clone()) {
-                            abbr_keys.push(abbr_key.clone());
-                        }
-                        push_user_key(&abbr_key);
-                        // 純簡拼 "ng" 歧義展開：在詞圖中同時支援單一音節 "ng" / "ngo"
-                        if slice.len() == 2 && abbr_key == "ng" {
-                            for extra in ["ng", "ngo"] {
-                                if seen_full_keys.insert(extra.to_string()) {
-                                    full_keys.push(extra.to_string());
-                                }
-                                push_user_key(extra);
-                            }
-                        }
-                        (abbr_key.clone(), None)
+                }
+                SpanMode::Hybrid => {
+                    if seen_abbr_keys.insert(desc.abbr_key.clone()) {
+                        abbr_keys.push(desc.abbr_key.clone());
                     }
-                    SpanMode::Hybrid => {
-                        if seen_abbr_keys.insert(abbr_key.clone()) {
-                            abbr_keys.push(abbr_key.clone());
-                        }
-                        push_user_key(&abbr_key);
-                        (abbr_key.clone(), None)
+                    push_user_key(&desc.abbr_key);
+                }
+                SpanMode::SingleAbbr => {
+                    if seen_single_abbr.insert(desc.lookup_key.clone()) {
+                        single_abbr_chars.push(desc.lookup_key.clone());
                     }
-                    SpanMode::SingleAbbr => {
-                        let single = slice[0].normalized_jyutping.clone();
-                        if seen_single_abbr.insert(single.clone()) {
-                            single_abbr_chars.push(single.clone());
-                        }
-                        push_user_key(&single);
-                        (single, None)
-                    }
-                };
-
-                span_descs[i][j] = Some(SpanDescriptor {
-                    mode,
-                    lookup_key,
-                    alt_full_key,
-                    abbr_key,
-                    full_count,
-                    abbr_count,
-                });
+                    push_user_key(&desc.lookup_key);
+                }
             }
         }
 
-        // 2. 批次從系統詞庫 cantonese_dict 撈取四類候選詞條：
-        //    - 情況 A：全拼區間 (toneless IN (...))
-        //    - 情況 B / C：多音節簡拼與混合區間錨點池 (abbr = ? ORDER BY weight DESC LIMIT 50)
-        //    - 情況 D：單一簡拼單字保底 (abbr = ? AND length(zh_word) = 1)
+        // 2. 批次從系統詞庫 cantonese_dict 撈取四類候選詞條
         let sys_full_map = Self::batch_query_cantonese_dict(conn, &full_keys);
         let sys_abbr_pool = Self::query_abbr_pools(conn, &abbr_keys);
-        let single_abbr_map = Self::query_single_abbr_chars(conn, &single_abbr_chars);
+        let single_abbr_map = Self::query_single_abbr_chars(conn, &single_abbr_chars, fuzzy_config);
 
-        // 3. 批次從 user_dict 撈取相關個人詞頻 (user_unigrams) 與上下文連帶 (user_bigrams)
+        // 3. 批次從 user_dict 撈取相關個人詞頻與上下文連帶
         let uni_map = user_dict.query_unigrams_batch(&all_user_keys);
         let bi_map = user_dict.query_bigrams_batch(&all_user_keys);
+        let now_micros = current_unix_micros();
 
-        // 快取每個 Full 音節位置展開後的多制式/懶音變體集合，加速情況 C 混合過濾
-        let full_variants_cache: Vec<Option<HashSet<String>>> = syllables
-            .iter()
-            .map(|s| match &s.kind {
-                SyllableKind::Full(jp) => {
-                    let mut set: HashSet<String> = expand_phonetic_queries(jp)
-                        .into_iter()
-                        .map(|q| q.jyutping)
-                        .collect();
-                    set.insert(jp.clone());
-                    Some(set)
-                }
-                SyllableKind::Abbr(_) => None,
-            })
-            .collect();
+        // 4. 組裝每個 Descriptor 邊的候選詞清單，並依終點 end_char 分桶
+        struct EdgeGroup {
+            desc: SpanDescriptor,
+            words: Vec<LatticeWord>,
+        }
 
-        // 4. 組裝每個區間 [i..j] 的詞圖候選清單
-        let mut lattice: Vec<Vec<Vec<LatticeWord>>> = vec![vec![Vec::new(); n + 1]; n];
-        for i in 0..n {
-            let max_j = (i + MAX_LATTICE_SPAN).min(n);
-            for j in (i + 1)..=max_j {
-                let Some(ref desc) = span_descs[i][j] else {
-                    continue;
-                };
-                let slice = &syllables[i..j];
-                let mut words: Vec<LatticeWord> = Vec::with_capacity(TOP_K_PER_SPAN + 2);
-                let mut seen_words: HashSet<String> = HashSet::new();
+        let mut incoming_by_end: Vec<Vec<EdgeGroup>> =
+            (0..=node_count).map(|_| Vec::new()).collect();
+        let mut lattice_words_set: HashSet<String> = HashSet::new();
+        if let Some(prev) = last_committed_word {
+            if !prev.is_empty() {
+                lattice_words_set.insert(prev.to_string());
+            }
+        }
 
-                match desc.mode {
-                    SpanMode::AllFull => {
-                        // 情況 A：全為 Full 音節
-                        if output_mode == OutputMode::Written {
-                            let written_hits = written_cantonese_mapping(&desc.lookup_key)
-                                .or_else(|| {
-                                    desc.alt_full_key
-                                        .as_deref()
-                                        .and_then(written_cantonese_mapping)
-                                });
-                            if let Some(written_words) = written_hits {
-                                for (idx, &w) in written_words.iter().enumerate() {
-                                    if seen_words.insert(w.to_string()) {
-                                        words.push(LatticeWord {
-                                            word: w.to_string(),
-                                            matched_code: desc.lookup_key.clone(),
-                                            db_weight: 12_000 - (idx as i32 * 100),
-                                            user_boost: 0,
-                                            source: CandidateSource::Jyutping,
-                                        });
-                                    }
+        for desc in descs {
+            let mut words: Vec<LatticeWord> = Vec::with_capacity(TOP_K_PER_SPAN + 2);
+            let mut seen_words: HashSet<String> = HashSet::new();
+
+            match desc.mode {
+                SpanMode::AllFull => {
+                    if output_mode == OutputMode::Written {
+                        let written_hits = written_cantonese_mapping(&desc.lookup_key).or_else(
+                            || {
+                                desc.alt_full_key
+                                    .as_deref()
+                                    .and_then(written_cantonese_mapping)
+                            },
+                        );
+                        if let Some(written_words) = written_hits {
+                            for (idx, &w) in written_words.iter().enumerate() {
+                                if seen_words.insert(w.to_string()) {
+                                    words.push(LatticeWord {
+                                        word: w.to_string(),
+                                        matched_code: desc.lookup_key.clone(),
+                                        db_weight: 12_000 - (idx as i32 * 100),
+                                        user_boost: 0,
+                                        source: CandidateSource::Jyutping,
+                                    });
                                 }
                             }
                         }
+                    }
 
-                        if let Some(entries) = sys_full_map.get(&desc.lookup_key) {
+                    if let Some(entries) = sys_full_map.get(&desc.lookup_key) {
+                        for lw in entries {
+                            if seen_words.insert(lw.word.clone()) {
+                                words.push(lw.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref alt) = desc.alt_full_key {
+                        if let Some(entries) = sys_full_map.get(alt) {
                             for lw in entries {
                                 if seen_words.insert(lw.word.clone()) {
                                     words.push(lw.clone());
                                 }
                             }
                         }
-                        if let Some(ref alt) = desc.alt_full_key {
-                            if let Some(entries) = sys_full_map.get(alt) {
+                    }
+
+                    if desc.span_len == 2 && words.is_empty() {
+                        let fuzzy_keys: Vec<_> =
+                            expand_phonetic_queries_with_config(&desc.lookup_key, fuzzy_config)
+                                .into_iter()
+                                .filter(|fq| fq.jyutping != desc.lookup_key)
+                                .take(4)
+                                .collect();
+                        let just_keys: Vec<String> =
+                            fuzzy_keys.iter().map(|q| q.jyutping.clone()).collect();
+                        let extra_map = Self::batch_query_cantonese_dict(conn, &just_keys);
+                        for fq in fuzzy_keys {
+                            if let Some(entries) = extra_map.get(&fq.jyutping) {
                                 for lw in entries {
                                     if seen_words.insert(lw.word.clone()) {
+                                        let mut adjusted = lw.clone();
+                                        adjusted.db_weight += fq.penalty;
+                                        if fq.is_fuzzy {
+                                            adjusted.source = CandidateSource::Fuzzy;
+                                        }
+                                        words.push(adjusted);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Self::merge_user_unigrams(
+                        &mut words,
+                        &mut seen_words,
+                        uni_map.get(&desc.lookup_key),
+                        &desc.lookup_key,
+                        now_micros,
+                    );
+                    if let Some(ref alt) = desc.alt_full_key {
+                        Self::merge_user_unigrams(
+                            &mut words,
+                            &mut seen_words,
+                            uni_map.get(alt),
+                            alt,
+                            now_micros,
+                        );
+                    }
+                }
+
+                SpanMode::AllAbbrMulti => {
+                    if let Some(pool) = sys_abbr_pool.get(&desc.abbr_key) {
+                        for entry in pool {
+                            if entry.syllables.len() != desc.span_len {
+                                continue;
+                            }
+                            if desc.span_len >= 3 && entry.weight < ABBR_LONG_SPAN_MIN_WEIGHT {
+                                continue;
+                            }
+                            if seen_words.insert(entry.word.clone()) {
+                                words.push(LatticeWord {
+                                    word: entry.word.clone(),
+                                    matched_code: entry.toned_jp.clone(),
+                                    db_weight: entry.weight,
+                                    user_boost: 0,
+                                    source: CandidateSource::Jyutping,
+                                });
+                                if words.len() >= TOP_K_PER_SPAN + 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if desc.span_len == 2 && desc.abbr_key == "ng" {
+                        for extra in ["ngo", "ng"] {
+                            if let Some(entries) = sys_full_map.get(extra) {
+                                for lw in entries {
+                                    if lw.word.chars().count() == 1
+                                        && seen_words.insert(lw.word.clone())
+                                    {
                                         words.push(lw.clone());
                                     }
                                 }
                             }
-                        }
-
-                        Self::merge_user_unigrams(
-                            &mut words,
-                            &mut seen_words,
-                            uni_map.get(&desc.lookup_key),
-                            &desc.lookup_key,
-                        );
-                        if let Some(ref alt) = desc.alt_full_key {
                             Self::merge_user_unigrams(
                                 &mut words,
                                 &mut seen_words,
-                                uni_map.get(alt),
-                                alt,
+                                uni_map.get(extra),
+                                extra,
+                                now_micros,
                             );
                         }
                     }
 
-                    SpanMode::AllAbbrMulti => {
-                        // 情況 B：全為 Abbr 且跨度 >= 2
-                        if let Some(pool) = sys_abbr_pool.get(&desc.abbr_key) {
-                            let span_len = j - i;
-                            for entry in pool {
-                                if entry.syllables.len() != span_len {
-                                    continue;
-                                }
-                                if span_len >= 3 && entry.weight < ABBR_LONG_SPAN_MIN_WEIGHT {
-                                    continue;
-                                }
-                                if seen_words.insert(entry.word.clone()) {
-                                    words.push(LatticeWord {
-                                        word: entry.word.clone(),
-                                        matched_code: entry.toned_jp.clone(),
-                                        db_weight: entry.weight,
-                                        user_boost: 0,
-                                        source: CandidateSource::Jyutping,
-                                    });
-                                    if words.len() >= TOP_K_PER_SPAN + 2 {
-                                        break;
-                                    }
-                                }
+                    Self::merge_user_unigrams(
+                        &mut words,
+                        &mut seen_words,
+                        uni_map.get(&desc.abbr_key),
+                        &desc.abbr_key,
+                        now_micros,
+                    );
+                }
+
+                SpanMode::Hybrid => {
+                    let full_variants_slice =
+                        Self::build_variants_for_slice(&desc.spans, fuzzy_config);
+                    if let Some(pool) = sys_abbr_pool.get(&desc.abbr_key) {
+                        for entry in pool {
+                            if entry.syllables.len() != desc.span_len {
+                                continue;
                             }
-                        }
-
-                        // 純簡拼 "ng" 歧義展開：同時支援單一音節 "ng" / "ngo" 的單字（如「我」「五」）
-                        if slice.len() == 2 && desc.abbr_key == "ng" {
-                            for extra in ["ngo", "ng"] {
-                                if let Some(entries) = sys_full_map.get(extra) {
-                                    for lw in entries {
-                                        if lw.word.chars().count() == 1
-                                            && seen_words.insert(lw.word.clone())
-                                        {
-                                            words.push(lw.clone());
-                                        }
-                                    }
-                                }
-                                Self::merge_user_unigrams(
-                                    &mut words,
-                                    &mut seen_words,
-                                    uni_map.get(extra),
-                                    extra,
-                                );
+                            if desc.span_len >= 3 && entry.weight < ABBR_LONG_SPAN_MIN_WEIGHT {
+                                continue;
                             }
-                        }
-
-                        Self::merge_user_unigrams(
-                            &mut words,
-                            &mut seen_words,
-                            uni_map.get(&desc.abbr_key),
-                            &desc.abbr_key,
-                        );
-                    }
-
-                    SpanMode::Hybrid => {
-                        // 情況 C：Full + Abbr 混合區間，先以 abbr_key 撈出前 50 筆再逐音節核對 Full 錨點
-                        if let Some(pool) = sys_abbr_pool.get(&desc.abbr_key) {
-                            let span_len = j - i;
-                            for entry in pool {
-                                if entry.syllables.len() != span_len {
-                                    continue;
+                            if Self::matches_hybrid_anchors(&entry.syllables, &full_variants_slice)
+                                && seen_words.insert(entry.word.clone())
+                            {
+                                words.push(LatticeWord {
+                                    word: entry.word.clone(),
+                                    matched_code: entry.toned_jp.clone(),
+                                    db_weight: entry.weight,
+                                    user_boost: 0,
+                                    source: CandidateSource::Jyutping,
+                                });
+                                if words.len() >= TOP_K_PER_SPAN + 2 {
+                                    break;
                                 }
-                                // 若混合區間跨度 >= 3 且有簡拼，僅納入高頻詞條（避免低頻固定長詞如「今日好焗」壓過「今日 + 香港」）
-                                if span_len >= 3 && entry.weight < ABBR_LONG_SPAN_MIN_WEIGHT {
-                                    continue;
-                                }
-                                if Self::matches_hybrid_anchors(
-                                    &entry.syllables,
-                                    &full_variants_cache[i..j],
-                                ) && seen_words.insert(entry.word.clone())
-                                {
-                                    words.push(LatticeWord {
-                                        word: entry.word.clone(),
-                                        matched_code: entry.toned_jp.clone(),
-                                        db_weight: entry.weight,
-                                        user_boost: 0,
-                                        source: CandidateSource::Jyutping,
-                                    });
-                                    if words.len() >= TOP_K_PER_SPAN + 2 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        // 同步比對個人學習詞庫中的自造詞/記憶詞條
-                        if let Some(uni_entries) = uni_map.get(&desc.abbr_key) {
-                            let filtered: Vec<UserUnigramEntry> = uni_entries
-                                .iter()
-                                .filter(|e| {
-                                    Self::user_entry_matches_hybrid(e, slice, &full_variants_cache[i..j])
-                                })
-                                .cloned()
-                                .collect();
-                            if !filtered.is_empty() {
-                                Self::merge_user_unigrams(
-                                    &mut words,
-                                    &mut seen_words,
-                                    Some(&filtered),
-                                    &desc.abbr_key,
-                                );
                             }
                         }
                     }
 
-                    SpanMode::SingleAbbr => {
-                        // 情況 D：單一 Abbr 音節 [i..i+1]，查詢最高頻單字作為單字節點保底
-                        if let Some(entries) = single_abbr_map.get(&desc.lookup_key) {
-                            for lw in entries {
-                                if seen_words.insert(lw.word.clone()) {
-                                    words.push(lw.clone());
-                                }
-                            }
+                    if let Some(uni_entries) = uni_map.get(&desc.abbr_key) {
+                        let filtered: Vec<UserUnigramEntry> = uni_entries
+                            .iter()
+                            .filter(|e| {
+                                Self::user_entry_matches_hybrid(
+                                    e,
+                                    &desc.spans,
+                                    &full_variants_slice,
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered.is_empty() {
+                            Self::merge_user_unigrams(
+                                &mut words,
+                                &mut seen_words,
+                                Some(&filtered),
+                                &desc.abbr_key,
+                                now_micros,
+                            );
                         }
-                        Self::merge_user_unigrams(
-                            &mut words,
-                            &mut seen_words,
-                            uni_map.get(&desc.lookup_key),
-                            &desc.lookup_key,
-                        );
                     }
                 }
 
-                // 若單音節區間仍完全無候選詞，提供原始拼音保底邊確保詞圖連通
-                if words.is_empty() && j == i + 1 {
-                    let fallback = raw_input
-                        .get(syllables[i].start_byte..syllables[i].end_byte)
-                        .unwrap_or(desc.lookup_key.as_str())
-                        .to_string();
-                    words.push(LatticeWord {
-                        word: fallback,
-                        matched_code: desc.lookup_key.clone(),
-                        db_weight: 100,
-                        user_boost: 0,
-                        source: CandidateSource::Jyutping,
-                    });
+                SpanMode::SingleAbbr => {
+                    if let Some(entries) = single_abbr_map.get(&desc.lookup_key) {
+                        for lw in entries {
+                            if seen_words.insert(lw.word.clone()) {
+                                words.push(lw.clone());
+                            }
+                        }
+                    }
+                    Self::merge_user_unigrams(
+                        &mut words,
+                        &mut seen_words,
+                        uni_map.get(&desc.lookup_key),
+                        &desc.lookup_key,
+                        now_micros,
+                    );
                 }
-
-                // 依綜合權重降序排列，並保留前 TOP_K_PER_SPAN 條參與 Viterbi 路徑計算
-                words.sort_by(|a, b| (b.db_weight + b.user_boost).cmp(&(a.db_weight + a.user_boost)));
-                if words.len() > TOP_K_PER_SPAN {
-                    words.truncate(TOP_K_PER_SPAN);
-                }
-                lattice[i][j] = words;
             }
+
+            // 若單步區間仍完全無候選詞，提供原始拼音保底邊確保詞圖連通
+            if words.is_empty() && desc.span_len == 1 {
+                let fallback = raw_input
+                    .get(desc.spans[0].start_byte..desc.spans[0].end_byte)
+                    .unwrap_or(desc.lookup_key.as_str())
+                    .to_string();
+                words.push(LatticeWord {
+                    word: fallback,
+                    matched_code: desc.lookup_key.clone(),
+                    db_weight: 100,
+                    user_boost: 0,
+                    source: CandidateSource::Jyutping,
+                });
+            }
+
+            if words.is_empty() {
+                continue;
+            }
+
+            words.sort_by(|a, b| (b.db_weight + b.user_boost).cmp(&(a.db_weight + a.user_boost)));
+            if words.len() > TOP_K_PER_SPAN {
+                words.truncate(TOP_K_PER_SPAN);
+            }
+            for lw in &words {
+                lattice_words_set.insert(lw.word.clone());
+            }
+
+            let end_c = desc.end_char;
+            incoming_by_end[end_c].push(EdgeGroup { desc, words });
         }
 
-        // 5. 執行 Viterbi 動態規劃
+        // 預先批次載入詞圖詞彙之間的靜態系統 Bigram（若 system_bigrams 表存在）
+        let sys_bigram_map = Self::query_system_bigrams(conn, &lattice_words_set);
+
+        // 5. 執行 Top-K Beam Viterbi 動態規劃
         #[derive(Clone)]
         struct DpState {
             score: i64,
             prev_idx: usize,
+            prev_rank: usize,
             chosen_word: String,
             chosen_code: String,
         }
 
-        let mut dp: Vec<Option<DpState>> = vec![None; n + 1];
-        dp[0] = Some(DpState {
+        let mut dp: Vec<Vec<DpState>> = vec![Vec::new(); node_count + 1];
+        dp[0].push(DpState {
             score: 0,
             prev_idx: 0,
+            prev_rank: 0,
             chosen_word: last_committed_word.unwrap_or("").to_string(),
             chosen_code: String::new(),
         });
 
-        for j in 1..=n {
-            let min_i = j.saturating_sub(MAX_LATTICE_SPAN);
-            for i in min_i..j {
-                let Some(ref desc) = span_descs[i][j] else {
-                    continue;
-                };
-                let candidates = &lattice[i][j];
-                if candidates.is_empty() {
+        // 同步保存每個起點為 0 的最佳評分前綴候選供部分選字使用
+        let mut prefix_edge_groups: Vec<(usize, i32, Vec<LatticeWord>)> = Vec::new();
+
+        for j in 1..=node_count {
+            let mut best_by_word: HashMap<String, DpState> = HashMap::new();
+
+            for group in &incoming_by_end[j] {
+                let desc = &group.desc;
+                let i = desc.start_char;
+                if dp[i].is_empty() {
                     continue;
                 }
-                let (prev_score, prev_idx, prev_word, prev_code) = match dp[i].as_ref() {
-                    Some(s) => (
-                        s.score,
-                        s.prev_idx,
-                        s.chosen_word.clone(),
-                        s.chosen_code.clone(),
-                    ),
-                    None => continue,
-                };
 
-                // 若為純簡拼 "ng" 展開出的單一漢字（如 [Abbr("n"), Abbr("g")] -> 「我」），其語意跨度為 1 個漢字而非 2 個漢字
-                let span = (j - i) as i64;
+                let span = desc.span_len as i64;
                 let is_ng_single_char_span = desc.mode == SpanMode::AllAbbrMulti
                     && desc.abbr_key == "ng"
-                    && j - i == 2;
+                    && desc.span_len == 2;
                 let effective_span = |lw: &LatticeWord| -> i64 {
                     if is_ng_single_char_span && lw.word.chars().count() == 1 {
                         1
@@ -515,161 +714,182 @@ impl SentenceDecoder {
                     }
                 };
 
-                // 對單音節起點 i==1 保留所有同級候選字（如「你」「我」）以便搭配下一詞的語義轉移分選出最佳首字
-                let mut prev_alternatives: Vec<(i64, usize, String, String)> = Vec::new();
-                if prev_idx == 0 && i == 1 {
-                    for alt_lw in &lattice[0][1] {
-                        let alt_span = 1i64;
-                        let alt_kind = span_descs[0][1]
-                            .as_ref()
-                            .map(|d| (d.full_count * 1_200) + (d.abbr_count * 300))
-                            .unwrap_or(0);
-                        let alt_score = (alt_lw.db_weight as i64) * alt_span
-                            + (alt_lw.user_boost as i64)
-                            + ((alt_span * alt_span * 3_500) - 2_000)
-                            + alt_kind;
-                        prev_alternatives.push((
-                            alt_score,
-                            0,
-                            alt_lw.word.clone(),
-                            alt_lw.matched_code.clone(),
-                        ));
-                    }
-                }
-                if prev_alternatives.is_empty() {
-                    prev_alternatives.push((prev_score, prev_idx, prev_word.clone(), prev_code));
+                if i == 0 && j < node_count {
+                    let kind_bonus =
+                        ((desc.full_count * 1_200) + (desc.abbr_count * 300)) as i32;
+                    let span_i32 = desc.span_len as i32;
+                    let span_bonus = (span_i32 * span_i32 * 3_500) - 2_000 + kind_bonus;
+                    prefix_edge_groups.push((desc.end_byte, span_bonus, group.words.clone()));
                 }
 
-                for (alt_prev_score, _alt_prev_idx, alt_prev_word, alt_prev_code) in
-                    &prev_alternatives
-                {
-                    let bigram_hits = if !alt_prev_word.is_empty() {
+                for (prev_rank, prev_state) in dp[i].iter().enumerate() {
+                    let prev_word = &prev_state.chosen_word;
+                    let bigram_hits = if !prev_word.is_empty() {
                         bi_map
-                            .get(&(alt_prev_word.clone(), desc.lookup_key.clone()))
+                            .get(&(prev_word.clone(), desc.lookup_key.clone()))
                             .or_else(|| {
                                 desc.alt_full_key
                                     .as_ref()
-                                    .and_then(|alt| bi_map.get(&(alt_prev_word.clone(), alt.clone())))
+                                    .and_then(|alt| bi_map.get(&(prev_word.clone(), alt.clone())))
                             })
                     } else {
                         None
                     };
 
-                    for lw in candidates {
+                    for lw in &group.words {
                         let eff_span = effective_span(lw);
                         let span_bonus = (eff_span * eff_span * 3_500) - 2_000;
                         let kind_bonus = if is_ng_single_char_span && eff_span == 1 {
-                            // 當 "ng" 展開為單一音節（如 "ng" + "gjhhg" -> 我今日去香港）時，
-                            // 必須確保高頻單字「我」分數高於同區間 2 字低頻詞（如 "𠸎家" weight=6200 -> 25000）
                             15_000
                         } else {
                             (desc.full_count * 1_200) + (desc.abbr_count * 300)
                         };
                         let word_weight = (lw.db_weight as i64) * eff_span;
                         let user_boost = lw.user_boost as i64;
-                        let bigram_bonus = if bigram_hits.is_some_and(|set| set.contains(&lw.word)) {
+                        let bigram_bonus = if bigram_hits.is_some_and(|set| set.contains(&lw.word))
+                        {
                             6_000
                         } else {
                             0
                         };
-                        let collocation_bonus =
-                            Self::builtin_collocation_bonus(alt_prev_word, &lw.word);
+                        let sys_collocation = sys_bigram_map
+                            .get(&(prev_word.clone(), lw.word.clone()))
+                            .copied()
+                            .unwrap_or_else(|| {
+                                Self::builtin_collocation_bonus(prev_word, &lw.word)
+                            });
                         let edge_score = word_weight
                             + user_boost
                             + span_bonus
                             + kind_bonus
                             + bigram_bonus
-                            + collocation_bonus;
-                        let total = alt_prev_score + edge_score;
-                        let should_update = match &dp[j] {
+                            + sys_collocation;
+                        let total = prev_state.score + edge_score;
+
+                        let should_update = match best_by_word.get(&lw.word) {
                             None => true,
                             Some(existing) => total > existing.score,
                         };
                         if should_update {
-                            if i == 1 && prev_idx == 0 && *alt_prev_word != prev_word {
-                                dp[1] = Some(DpState {
-                                    score: *alt_prev_score,
-                                    prev_idx: 0,
-                                    chosen_word: alt_prev_word.clone(),
-                                    chosen_code: alt_prev_code.clone(),
+                            best_by_word.insert(
+                                lw.word.clone(),
+                                DpState {
+                                    score: total,
+                                    prev_idx: i,
+                                    prev_rank,
+                                    chosen_word: lw.word.clone(),
+                                    chosen_code: lw.matched_code.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            if !best_by_word.is_empty() {
+                let mut states: Vec<DpState> = best_by_word.into_values().collect();
+                states.sort_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.chosen_word.cmp(&b.chosen_word))
+                });
+                if states.len() > BEAM_WIDTH {
+                    states.truncate(BEAM_WIDTH);
+                }
+                dp[j] = states;
+            }
+        }
+
+        let final_state = dp[node_count].first()?;
+        let total_score = final_state.score.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+        // 6. 從 dp[N][0] 反向回溯組出整句漢字與分段詞彙
+        let mut word_segments: Vec<String> = Vec::new();
+        let mut code_segments: Vec<String> = Vec::new();
+        let mut span_bounds: Vec<(usize, usize)> = Vec::new();
+        let mut cur_idx = node_count;
+        let mut cur_rank = 0usize;
+        while cur_idx > 0 {
+            let state = dp[cur_idx].get(cur_rank)?;
+            word_segments.push(state.chosen_word.clone());
+            code_segments.push(state.chosen_code.clone());
+            span_bounds.push((state.prev_idx, cur_idx));
+            cur_rank = state.prev_rank;
+            cur_idx = state.prev_idx;
+        }
+        word_segments.reverse();
+        code_segments.reverse();
+        span_bounds.reverse();
+
+        let segments: Vec<(String, String)> = word_segments
+            .iter()
+            .cloned()
+            .zip(code_segments.iter().cloned())
+            .collect();
+        let full_sentence: String = word_segments.concat();
+        let matched_code: String = code_segments.join(" ");
+        let is_single_whole_word = span_bounds.len() == 1;
+
+        // 7. 生成從起點開始的前綴候選詞（供步進式部分選字）
+        let mut prefix_candidates: Vec<Candidate> = Vec::new();
+        let mut seen_prefix_words: HashSet<String> = HashSet::new();
+        seen_prefix_words.insert(full_sentence.clone());
+
+        let first_end_byte = span_bounds
+            .first()
+            .and_then(|&(_, end_c)| {
+                incoming_by_end[end_c]
+                    .iter()
+                    .find(|g| g.desc.start_char == 0)
+                    .map(|g| g.desc.end_byte)
+            });
+
+        // 若最佳路徑有多段詞，先納入第一段詞（確保如 "gamjathg" 的第 2 順位必為 "今日"）
+        if let Some(target_end_byte) = first_end_byte {
+            if span_bounds.len() > 1 {
+                for (end_byte, span_bonus, words) in &prefix_edge_groups {
+                    if *end_byte == target_end_byte {
+                        let span_i32 = words
+                            .first()
+                            .map(|w| w.word.chars().count().max(1) as i32)
+                            .unwrap_or(1);
+                        for lw in words {
+                            if seen_prefix_words.insert(lw.word.clone()) {
+                                let score =
+                                    (lw.db_weight * span_i32) + lw.user_boost + *span_bonus;
+                                prefix_candidates.push(Candidate {
+                                    word: lw.word.clone(),
+                                    matched_code: lw.matched_code.clone(),
+                                    source: lw.source,
+                                    score,
+                                    consumed_chars: *end_byte,
                                 });
                             }
-                            dp[j] = Some(DpState {
-                                score: total,
-                                prev_idx: i,
-                                chosen_word: lw.word.clone(),
-                                chosen_code: lw.matched_code.clone(),
-                            });
                         }
                     }
                 }
             }
         }
 
-        let final_state = dp[n].as_ref()?;
-        let total_score = final_state.score.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-
-        // 6. 從 dp[N] 反向回溯組出整句漢字與路徑邊界
-        let mut word_segments: Vec<String> = Vec::new();
-        let mut code_segments: Vec<String> = Vec::new();
-        let mut span_bounds: Vec<(usize, usize)> = Vec::new();
-        let mut cur = n;
-        while cur > 0 {
-            let state = dp[cur].as_ref()?;
-            word_segments.push(state.chosen_word.clone());
-            code_segments.push(state.chosen_code.clone());
-            span_bounds.push((state.prev_idx, cur));
-            cur = state.prev_idx;
-        }
-        word_segments.reverse();
-        code_segments.reverse();
-        span_bounds.reverse();
-
-        let full_sentence: String = word_segments.concat();
-        let matched_code: String = code_segments.join(" ");
-        let is_single_whole_word = span_bounds.len() == 1;
-
-        // 7. 生成從第 0 個音節開始的前綴候選詞（供步進式部分選字：優先放入最佳路徑的首個開頭詞）
-        let mut prefix_candidates: Vec<Candidate> = Vec::new();
-        let mut seen_prefix_words: HashSet<String> = HashSet::new();
-        seen_prefix_words.insert(full_sentence.clone());
-
-        let mut push_span_candidates = |k: usize| {
-            if k == 0 || k >= n {
-                return;
-            }
-            let consumed_chars = syllables[k - 1].end_byte;
-            let span_i64 = k as i32;
-            let kind_bonus = span_descs[0][k]
-                .as_ref()
-                .map(|d| (d.full_count * 1_200 + d.abbr_count * 300) as i32)
-                .unwrap_or(0);
-            let span_bonus = (span_i64 * span_i64 * 3_500) - 2_000 + kind_bonus;
-
-            for lw in &lattice[0][k] {
+        // 其餘前綴依 consumed_chars 由長到短納入
+        prefix_edge_groups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (end_byte, span_bonus, words) in prefix_edge_groups {
+            let span_i32 = words
+                .first()
+                .map(|w| w.word.chars().count().max(1) as i32)
+                .unwrap_or(1);
+            for lw in words {
                 if seen_prefix_words.insert(lw.word.clone()) {
-                    let score = (lw.db_weight * span_i64) + lw.user_boost + span_bonus;
+                    let score = (lw.db_weight * span_i32) + lw.user_boost + span_bonus;
                     prefix_candidates.push(Candidate {
-                        word: lw.word.clone(),
-                        matched_code: lw.matched_code.clone(),
+                        word: lw.word,
+                        matched_code: lw.matched_code,
                         source: lw.source,
                         score,
-                        consumed_chars,
+                        consumed_chars: end_byte,
                     });
                 }
             }
-        };
-
-        // 若最佳路徑有多段詞，先納入第一段詞（確保如 "gamjathg" 的第 2 順位必為 "今日"）
-        if let Some(&(first_start, first_end)) = span_bounds.first() {
-            if first_start == 0 && first_end < n {
-                push_span_candidates(first_end);
-            }
-        }
-
-        let max_prefix_span = (n - 1).min(MAX_LATTICE_SPAN);
-        for k in (1..=max_prefix_span).rev() {
-            push_span_candidates(k);
         }
 
         Some(DecodedSentence {
@@ -677,8 +897,30 @@ impl SentenceDecoder {
             matched_code,
             total_score,
             is_single_whole_word,
+            segments,
             prefix_candidates,
         })
+    }
+
+    fn build_variants_for_slice(
+        slice: &[SyllableSpan],
+        fuzzy_config: &FuzzyConfig,
+    ) -> Vec<Option<HashSet<String>>> {
+        slice
+            .iter()
+            .map(|s| match &s.kind {
+                SyllableKind::Full(jp) => {
+                    let mut set: HashSet<String> =
+                        expand_phonetic_queries_with_config(jp, fuzzy_config)
+                            .into_iter()
+                            .map(|q| q.jyutping)
+                            .collect();
+                    set.insert(jp.clone());
+                    Some(set)
+                }
+                SyllableKind::Abbr(_) => None,
+            })
+            .collect()
     }
 
     /// 驗證資料庫候選詞的各音節是否吻合混合區間內的所有 `Full` 音節錨點
@@ -699,7 +941,7 @@ impl SentenceDecoder {
         true
     }
 
-    /// 驗證個人詞庫詞條是否吻合混合區間內的 `Full` 音節錨點
+    /// 驗證個人詞庫詞條是否吻合混合區間內的 `Full` 音節錨點（完整遞迴回溯版，正確處理前綴重疊如 `ga` / `gaa`）
     fn user_entry_matches_hybrid(
         entry: &UserUnigramEntry,
         slice: &[SyllableSpan],
@@ -708,45 +950,74 @@ impl SentenceDecoder {
         if entry.zh_word.chars().count() != slice.len() {
             return false;
         }
-        // 若所有 Full 音節片段均依序出現在無聲調全拼 `input_code` 中且剩餘長度合理，視為吻合
-        let mut cursor = 0usize;
-        for (idx, span) in slice.iter().enumerate() {
-            match &full_variants_slice[idx] {
-                Some(variants) => {
-                    let rem = &entry.input_code[cursor..];
-                    if let Some(matched) = variants.iter().find(|v| rem.starts_with(v.as_str())) {
-                        cursor += matched.len();
-                    } else {
-                        return false;
-                    }
-                }
-                None => {
-                    let rem = &entry.input_code[cursor..];
-                    if !rem.starts_with(span.abbr_char) {
-                        return false;
-                    }
-                    // 跳至下一個音節的合理起點（純簡拼至少佔 1 個字元）
-                    cursor += 1;
-                    while cursor < entry.input_code.len()
-                        && idx + 1 < slice.len()
-                        && full_variants_slice[idx + 1]
-                            .as_ref()
-                            .is_some_and(|vs| !vs.iter().any(|v| entry.input_code[cursor..].starts_with(v.as_str())))
-                    {
-                        cursor += 1;
-                    }
-                }
-            }
-        }
-        true
+        Self::match_hybrid_recursive(&entry.input_code, 0, slice, full_variants_slice, 0)
     }
 
-    /// 將 `user_unigrams` 個人詞頻與轉正自造詞合併至詞圖區間候選清單
+    fn match_hybrid_recursive(
+        input_code: &str,
+        cursor: usize,
+        slice: &[SyllableSpan],
+        full_variants_slice: &[Option<HashSet<String>>],
+        idx: usize,
+    ) -> bool {
+        if idx == slice.len() {
+            return cursor == input_code.len();
+        }
+        if cursor >= input_code.len() {
+            return false;
+        }
+        let rem = &input_code[cursor..];
+        let remaining_syllables = slice.len() - 1 - idx;
+
+        match &full_variants_slice[idx] {
+            Some(variants) => {
+                for v in variants {
+                    if rem.starts_with(v.as_str())
+                        && Self::match_hybrid_recursive(
+                            input_code,
+                            cursor + v.len(),
+                            slice,
+                            full_variants_slice,
+                            idx + 1,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            None => {
+                if !rem.starts_with(slice[idx].abbr_char) {
+                    return false;
+                }
+                let max_rem_len = input_code.len().saturating_sub(remaining_syllables);
+                let max_next = (cursor + 6).min(max_rem_len);
+                if remaining_syllables == 0 {
+                    return input_code.len() <= cursor + 6;
+                }
+                for next_cursor in (cursor + 1)..=max_next {
+                    if Self::match_hybrid_recursive(
+                        input_code,
+                        next_cursor,
+                        slice,
+                        full_variants_slice,
+                        idx + 1,
+                    ) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// 將 `user_unigrams` 個人詞頻與轉正自造詞合併至詞圖區間候選清單（含時間衰減 `latest_bonus`）
     fn merge_user_unigrams(
         words: &mut Vec<LatticeWord>,
         seen_words: &mut HashSet<String>,
         uni_opt: Option<&Vec<UserUnigramEntry>>,
         code: &str,
+        now_micros: i64,
     ) {
         let Some(uni_entries) = uni_opt else {
             return;
@@ -756,7 +1027,7 @@ impl SentenceDecoder {
         for e in uni_entries {
             let freq_bonus = (e.freq * 400).min(5_000);
             let latest_bonus = if Some(e.last_used) == max_last_used && e.last_used > 0 {
-                3_500
+                compute_latest_bonus(e.last_used, now_micros)
             } else {
                 0
             };
@@ -794,7 +1065,43 @@ impl SentenceDecoder {
         }
     }
 
-    /// 輕量級廣東話常見語法詞性轉移加分（協助純簡拼長句如 `"gjhhg"` 在同權重單字間穩定選出正確動詞）
+    /// 批次查詢靜態系統 Bigram 表 (`system_bigrams`)，僅執行 1 次 SQLite 批次查詢
+    fn query_system_bigrams(
+        conn: &Connection,
+        lattice_words: &HashSet<String>,
+    ) -> HashMap<(String, String), i64> {
+        let mut map = HashMap::new();
+        if lattice_words.is_empty() {
+            return map;
+        }
+        let words: Vec<&String> = lattice_words.iter().collect();
+        let placeholders: String = (1..=words.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT prev_word, next_word, bonus FROM system_bigrams WHERE prev_word IN ({placeholders})"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(words.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (prev_word, next_word, bonus) in rows.flatten() {
+                if lattice_words.contains(&next_word) {
+                    map.insert((prev_word, next_word), bonus);
+                }
+            }
+        }
+        map
+    }
+
+    /// 輕量級廣東話常見語法詞性轉移加分（協助純簡拼長句在無 `system_bigrams` 表時依然穩定選出正確動詞）
     #[inline]
     fn builtin_collocation_bonus(prev_word: &str, curr_word: &str) -> i64 {
         match (prev_word, curr_word) {
@@ -807,7 +1114,7 @@ impl SentenceDecoder {
         }
     }
 
-    /// 使用單次批次 SQL (`WHERE toneless IN (...)`) 從 `cantonese_dict` 撈取每個跨度音節碼的前 5 高分詞條
+    /// 以快取索引查詢從 `cantonese_dict` 撈取每個跨度音節碼的前 `TOP_K_PER_SPAN` 高分詞條
     fn batch_query_cantonese_dict(
         conn: &Connection,
         codes: &[String],
@@ -817,49 +1124,48 @@ impl SentenceDecoder {
             return map;
         }
 
-        let placeholders: String = (1..=codes.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT toneless, zh_word, jyutping_toned, weight
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT zh_word, jyutping_toned, weight
              FROM cantonese_dict
-             WHERE toneless IN ({placeholders})
-             ORDER BY weight DESC"
-        );
-
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return map;
-        };
-        let Ok(rows) = stmt.query_map(params_from_iter(codes.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i32>(3)?,
-            ))
-        }) else {
+             WHERE toneless = ?1
+             ORDER BY weight DESC
+             LIMIT 8",
+        ) else {
             return map;
         };
 
-        let mut seen_per_code: HashMap<String, HashSet<String>> = HashMap::new();
-        for (toneless, zh_word, toned_jp, weight) in rows.flatten() {
-            if zh_word.is_ascii() {
+        for code in codes {
+            let Ok(rows) = stmt.query_map(params![code], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            }) else {
                 continue;
+            };
+
+            let mut list = Vec::with_capacity(TOP_K_PER_SPAN);
+            let mut seen = HashSet::with_capacity(TOP_K_PER_SPAN);
+            for (zh_word, toned_jp, weight) in rows.flatten() {
+                if zh_word.is_ascii() {
+                    continue;
+                }
+                if seen.insert(zh_word.clone()) {
+                    list.push(LatticeWord {
+                        word: zh_word,
+                        matched_code: toned_jp,
+                        db_weight: weight,
+                        user_boost: 0,
+                        source: CandidateSource::Jyutping,
+                    });
+                    if list.len() >= TOP_K_PER_SPAN {
+                        break;
+                    }
+                }
             }
-            let list = map.entry(toneless.clone()).or_default();
-            if list.len() >= TOP_K_PER_SPAN {
-                continue;
-            }
-            let seen = seen_per_code.entry(toneless).or_default();
-            if seen.insert(zh_word.clone()) {
-                list.push(LatticeWord {
-                    word: zh_word,
-                    matched_code: toned_jp,
-                    db_weight: weight,
-                    user_boost: 0,
-                    source: CandidateSource::Jyutping,
-                });
+            if !list.is_empty() {
+                map.insert(code.clone(), list);
             }
         }
 
@@ -927,6 +1233,7 @@ impl SentenceDecoder {
     fn query_single_abbr_chars(
         conn: &Connection,
         abbr_chars: &[String],
+        fuzzy_config: &FuzzyConfig,
     ) -> HashMap<String, Vec<LatticeWord>> {
         let mut map: HashMap<String, Vec<LatticeWord>> = HashMap::new();
         if abbr_chars.is_empty() {
@@ -974,10 +1281,12 @@ impl SentenceDecoder {
             };
 
             collect_for(ch, 0);
-            if ch == "l" {
-                collect_for("n", -200);
-            } else if ch == "n" {
-                collect_for("l", -200);
+            if fuzzy_config.n_l {
+                if ch == "l" {
+                    collect_for("n", -200);
+                } else if ch == "n" {
+                    collect_for("l", -200);
+                }
             }
 
             words.sort_by(|a, b| b.db_weight.cmp(&a.db_weight));

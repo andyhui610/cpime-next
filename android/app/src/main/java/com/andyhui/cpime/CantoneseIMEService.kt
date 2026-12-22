@@ -1,11 +1,14 @@
 package com.andyhui.cpime
 
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,12 +26,14 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * CPIME-Next Android 輸入法服務
  *
  * 實作 `LifecycleOwner`、`ViewModelStoreOwner` 與 `SavedStateRegistryOwner`，
  * 並綁定至 IME `decorView` 與 `ComposeView`，確保 Jetpack Compose 軟鍵盤穩定運行。
+ * 所有 Rust FFI / SQLite 操作均透過單執行緒 `engineExecutor` 序列化非同步執行，避免阻塞主執行緒。
  */
 class CantoneseIMEService :
     InputMethodService(),
@@ -50,10 +55,14 @@ class CantoneseIMEService :
         get() = savedStateRegistryController.savedStateRegistry
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val initExecutor = Executors.newSingleThreadExecutor()
+    private val engineExecutor = Executors.newSingleThreadExecutor()
+    private val querySeq = AtomicLong(0L)
 
     @Volatile
     private var nativeEngine: NativeEngine? = null
+
+    @Volatile
+    private var isDestroyed = false
 
     private var inputBuffer by mutableStateOf("")
     private var segmentedPinyin by mutableStateOf("")
@@ -63,14 +72,22 @@ class CantoneseIMEService :
     private var isWrittenMode by mutableStateOf(false)
     private var isEnSentenceMode by mutableStateOf(false)
     private var isEngineReady by mutableStateOf(false)
+    private var keyboardLayoutMode by mutableStateOf(KeyboardLayoutMode.STANDARD)
+    private var enterActionLabel by mutableStateOf("↵")
+    private var imePrefs by mutableStateOf(ImePrefs())
+
+    private var userPreferredCantoneseMode = true
+    private var isSpecialFieldOverride = false
+    private var isIncognito = false
 
     override fun onCreate() {
         super.onCreate()
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        imePrefs = ImePrefs.load(applicationContext)
 
-        // 於背景執行緒複製資產資料庫並初始化 Rust 核心引擎，避免阻塞主執行緒
-        initExecutor.execute {
+        // 於背景單執行緒複製資產資料庫並初始化 Rust 核心引擎，避免阻塞主執行緒
+        engineExecutor.execute {
             val createdEngine = try {
                 val paths = AssetHelper.ensureDatabasesReady(applicationContext)
                 NativeEngine.create(paths.sysDbPath, paths.userDbPath)
@@ -78,15 +95,28 @@ class CantoneseIMEService :
                 null
             }
 
+            if (createdEngine != null) {
+                val prefs = ImePrefs.load(applicationContext)
+                createdEngine.setOutputMode(isWrittenMode)
+                createdEngine.setEnSentenceMode(isEnSentenceMode)
+                createdEngine.setIncognitoMode(isIncognito)
+                createdEngine.setFuzzyConfig(
+                    nL = prefs.fuzzyNL,
+                    ngZero = prefs.fuzzyNgZero,
+                    gwG = prefs.fuzzyGwG,
+                    kwK = prefs.fuzzyKwK,
+                    nNg = prefs.fuzzyNNg,
+                    tK = prefs.fuzzyTK,
+                )
+            }
+
             mainHandler.post {
-                if (lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) {
-                    createdEngine?.close()
+                if (isDestroyed || lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) {
+                    engineExecutor.execute { createdEngine?.close() }
                     return@post
                 }
                 nativeEngine = createdEngine
                 isEngineReady = createdEngine != null
-                createdEngine?.setOutputMode(isWrittenMode)
-                createdEngine?.setEnSentenceMode(isEnSentenceMode)
                 if (inputBuffer.isNotEmpty()) {
                     refreshCompositionAndCandidates()
                 }
@@ -110,18 +140,27 @@ class CantoneseIMEService :
                     isWrittenMode = isWrittenMode,
                     isEnSentenceMode = isEnSentenceMode,
                     isEngineReady = isEngineReady,
+                    layoutMode = keyboardLayoutMode,
+                    enterActionLabel = enterActionLabel,
+                    hapticsEnabled = imePrefs.hapticsEnabled,
+                    heightScale = imePrefs.heightScale,
                     onLetterClick = ::handleLetterInput,
+                    onDirectUpperLetter = ::handleDirectUpperLetter,
                     onBackspace = ::handleBackspace,
                     onBackspaceSwipeLeft = ::handleBackspaceSwipeLeft,
                     onSpace = ::handleSpace,
                     onMoveCursor = ::handleMoveCursor,
                     onEnter = ::handleEnter,
                     onCandidateClick = ::handleCandidateClick,
+                    onCandidateLongClick = { _, item -> handleForgetCandidate(item) },
                     onPunctuationClick = ::handlePunctuationInput,
                     onToggleLanguage = ::handleToggleLanguage,
                     onToggleOutputMode = ::handleToggleOutputMode,
                     onToggleEnSentenceMode = ::handleToggleEnSentenceMode,
                     onClearBuffer = ::clearCurrentBuffer,
+                    onSwitchIme = ::handleSwitchToNextIme,
+                    onShowImePicker = ::handleShowImePicker,
+                    onSwitchToStandardLayout = { keyboardLayoutMode = KeyboardLayoutMode.STANDARD },
                 )
             }
         }
@@ -142,6 +181,7 @@ class CantoneseIMEService :
         if (!restarting) {
             resetSessionState()
         }
+        applyEditorInfoHints(attribute)
     }
 
     override fun onFinishInput() {
@@ -151,31 +191,143 @@ class CantoneseIMEService :
 
     override fun onWindowShown() {
         super.onWindowShown()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // OEM-safe Lifecycle 狀態檢查，避免部分系統重複或跳階呼叫造成 LifecycleRegistry 崩潰
+        if (lifecycleRegistry.currentState == Lifecycle.State.CREATED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        }
+        if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+        syncPrefsToEngine()
     }
 
     override fun onWindowHidden() {
         super.onWindowHidden()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        if (lifecycleRegistry.currentState == Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        }
+        if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        }
     }
 
     override fun onDestroy() {
-        initExecutor.shutdownNow()
-        nativeEngine?.close()
+        isDestroyed = true
+        val engineToClose = nativeEngine
         nativeEngine = null
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        engineExecutor.execute {
+            engineToClose?.close()
+        }
+        engineExecutor.shutdown()
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
         store.clear()
         super.onDestroy()
     }
 
+    private fun syncPrefsToEngine() {
+        val loaded = ImePrefs.load(applicationContext)
+        imePrefs = loaded
+        engineExecutor.execute {
+            nativeEngine?.setFuzzyConfig(
+                nL = loaded.fuzzyNL,
+                ngZero = loaded.fuzzyNgZero,
+                gwG = loaded.fuzzyGwG,
+                kwK = loaded.fuzzyKwK,
+                nNg = loaded.fuzzyNNg,
+                tK = loaded.fuzzyTK,
+            )
+        }
+    }
+
+    private fun applyEditorInfoHints(attribute: EditorInfo?) {
+        val rawInputType = attribute?.inputType ?: 0
+        val typeClass = rawInputType and InputType.TYPE_MASK_CLASS
+        val variation = rawInputType and InputType.TYPE_MASK_VARIATION
+        val isMultiLine = (rawInputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+
+        val imeAction = if (isMultiLine) {
+            EditorInfo.IME_ACTION_NONE
+        } else {
+            attribute?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        }
+        enterActionLabel = when (imeAction) {
+            EditorInfo.IME_ACTION_SEARCH -> "搜尋"
+            EditorInfo.IME_ACTION_SEND -> "傳送"
+            EditorInfo.IME_ACTION_GO -> "前往"
+            EditorInfo.IME_ACTION_NEXT -> "下一項"
+            EditorInfo.IME_ACTION_DONE -> "完成"
+            else -> "↵"
+        }
+
+        val isPassword = (
+            typeClass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                )
+            ) || (
+            typeClass == InputType.TYPE_CLASS_NUMBER &&
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            )
+
+        val isNumeric = !isPassword && (
+            typeClass == InputType.TYPE_CLASS_NUMBER ||
+                typeClass == InputType.TYPE_CLASS_PHONE ||
+                typeClass == InputType.TYPE_CLASS_DATETIME
+            )
+
+        val isUrlOrEmail = typeClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_URI ||
+                variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+            )
+
+        if (isPassword || isNumeric || isUrlOrEmail) {
+            if (!isSpecialFieldOverride) {
+                userPreferredCantoneseMode = isCantoneseMode
+                isSpecialFieldOverride = true
+            }
+            isCantoneseMode = false
+            if (isEnSentenceMode) {
+                isEnSentenceMode = false
+                engineExecutor.execute { nativeEngine?.setEnSentenceMode(false) }
+            }
+            keyboardLayoutMode = when {
+                isNumeric -> KeyboardLayoutMode.NUMERIC
+                isUrlOrEmail -> KeyboardLayoutMode.URL_EMAIL
+                else -> KeyboardLayoutMode.STANDARD
+            }
+            updateIncognitoState(isPassword)
+        } else {
+            if (isSpecialFieldOverride) {
+                isCantoneseMode = userPreferredCantoneseMode
+                isSpecialFieldOverride = false
+            }
+            keyboardLayoutMode = KeyboardLayoutMode.STANDARD
+            updateIncognitoState(false)
+        }
+    }
+
+    private fun updateIncognitoState(enabled: Boolean) {
+        if (isIncognito != enabled) {
+            isIncognito = enabled
+            engineExecutor.execute {
+                nativeEngine?.setIncognitoMode(enabled)
+            }
+        }
+    }
+
     private fun resetSessionState() {
+        querySeq.incrementAndGet()
         inputBuffer = ""
         segmentedPinyin = ""
         candidates = emptyList()
         predictions = emptyList()
-        nativeEngine?.clearContext()
+        engineExecutor.execute {
+            nativeEngine?.clearContext()
+        }
     }
 
     private fun isEnSentenceActive(): Boolean {
@@ -193,18 +345,45 @@ class CantoneseIMEService :
         refreshCompositionAndCandidates()
     }
 
+    private fun handleDirectUpperLetter(upper: String) {
+        val ic = currentInputConnection ?: return
+        if (inputBuffer.isNotEmpty()) {
+            val raw = inputBuffer
+            querySeq.incrementAndGet()
+            ic.beginBatchEdit()
+            ic.commitText(raw + upper, 1)
+            ic.finishComposingText()
+            ic.endBatchEdit()
+            inputBuffer = ""
+            segmentedPinyin = ""
+            candidates = emptyList()
+            predictions = emptyList()
+            engineExecutor.execute { nativeEngine?.clearContext() }
+        } else {
+            ic.commitText(upper, 1)
+        }
+    }
+
     private fun handleBackspace() {
         val ic = currentInputConnection ?: return
         if (isCantoneseMode && inputBuffer.isNotEmpty()) {
             inputBuffer = inputBuffer.dropLast(1)
             if (inputBuffer.isEmpty()) {
+                val seq = querySeq.incrementAndGet()
                 segmentedPinyin = ""
                 candidates = emptyList()
                 ic.beginBatchEdit()
                 ic.setComposingText("", 1)
                 ic.finishComposingText()
                 ic.endBatchEdit()
-                predictions = nativeEngine?.getPredictions(16).orEmpty()
+                engineExecutor.execute {
+                    val preds = nativeEngine?.getPredictions(16).orEmpty()
+                    mainHandler.post {
+                        if (querySeq.get() == seq && inputBuffer.isEmpty() && !isDestroyed) {
+                            predictions = preds
+                        }
+                    }
+                }
             } else {
                 refreshCompositionAndCandidates()
             }
@@ -230,8 +409,11 @@ class CantoneseIMEService :
                 }
             }
         }
-        nativeEngine?.clearContext()
+        querySeq.incrementAndGet()
         predictions = emptyList()
+        engineExecutor.execute {
+            nativeEngine?.cancelContext()
+        }
     }
 
     private fun handleBackspaceSwipeLeft() {
@@ -244,8 +426,9 @@ class CantoneseIMEService :
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-            nativeEngine?.clearContext()
+            querySeq.incrementAndGet()
             predictions = emptyList()
+            engineExecutor.execute { nativeEngine?.cancelContext() }
             return
         }
 
@@ -272,8 +455,9 @@ class CantoneseIMEService :
             val deleteChars = (before.length - idx).coerceAtLeast(1)
             ic.deleteSurroundingText(deleteChars, 0)
         }
-        nativeEngine?.clearContext()
+        querySeq.incrementAndGet()
         predictions = emptyList()
+        engineExecutor.execute { nativeEngine?.cancelContext() }
     }
 
     private fun handleMoveCursor(direction: Int) {
@@ -293,11 +477,12 @@ class CantoneseIMEService :
                 if (first != null) {
                     handleCandidateClick(0, first)
                 } else {
+                    querySeq.incrementAndGet()
                     ic.commitText(inputBuffer.trimEnd(), 1)
                     inputBuffer = ""
                     segmentedPinyin = ""
                     candidates = emptyList()
-                    nativeEngine?.clearContext()
+                    engineExecutor.execute { nativeEngine?.clearContext() }
                 }
             } else {
                 inputBuffer += " "
@@ -310,20 +495,22 @@ class CantoneseIMEService :
             if (first != null) {
                 handleCandidateClick(0, first)
             } else {
-                // 若無候選詞，直接送出原始拼音字串並補空白
+                querySeq.incrementAndGet()
                 ic.beginBatchEdit()
                 ic.commitText("$inputBuffer ", 1)
+                ic.finishComposingText()
                 ic.endBatchEdit()
                 inputBuffer = ""
                 segmentedPinyin = ""
                 candidates = emptyList()
-                nativeEngine?.clearContext()
+                engineExecutor.execute { nativeEngine?.clearContext() }
             }
             return
         }
+        querySeq.incrementAndGet()
         ic.commitText(" ", 1)
-        nativeEngine?.clearContext()
         predictions = emptyList()
+        engineExecutor.execute { nativeEngine?.clearContext() }
     }
 
     private fun handleEnter() {
@@ -336,23 +523,28 @@ class CantoneseIMEService :
             }
             // 一般粵拼模式：Enter 鍵將目前原始英文字串原封不動上屏
             val raw = inputBuffer
+            querySeq.incrementAndGet()
+            ic.beginBatchEdit()
             ic.commitText(raw, 1)
+            ic.finishComposingText()
+            ic.endBatchEdit()
             inputBuffer = ""
             segmentedPinyin = ""
             candidates = emptyList()
-            nativeEngine?.clearContext()
             predictions = emptyList()
+            engineExecutor.execute { nativeEngine?.clearContext() }
             return
         }
 
-        nativeEngine?.clearContext()
+        querySeq.incrementAndGet()
         predictions = emptyList()
+        engineExecutor.execute { nativeEngine?.clearContext() }
 
         val editorInfo = currentInputEditorInfo
         val action = editorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
             ?: EditorInfo.IME_ACTION_NONE
         val isMultiLine = (editorInfo?.inputType ?: 0) and
-            android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
 
         if (!isMultiLine && action != EditorInfo.IME_ACTION_NONE &&
             action != EditorInfo.IME_ACTION_UNSPECIFIED
@@ -371,84 +563,161 @@ class CantoneseIMEService :
             refreshCompositionAndCandidates()
             return
         }
+        val currentBuffer = inputBuffer
+        val first = if (isCantoneseMode && currentBuffer.isNotEmpty()) candidates.firstOrNull() else null
+        querySeq.incrementAndGet()
+
         ic.beginBatchEdit()
-        if (isCantoneseMode && inputBuffer.isNotEmpty()) {
-            val first = candidates.firstOrNull()
-            val textToCommit = if (first != null) {
-                nativeEngine?.commitCandidate(inputBuffer, 0)?.ifEmpty { first.word } ?: first.word
-            } else {
-                inputBuffer
-            }
+        if (isCantoneseMode && currentBuffer.isNotEmpty()) {
+            val textToCommit = first?.word ?: currentBuffer
             ic.commitText(textToCommit, 1)
+            ic.finishComposingText()
             inputBuffer = ""
             segmentedPinyin = ""
             candidates = emptyList()
         }
         ic.commitText(punctuation, 1)
         ic.endBatchEdit()
-        nativeEngine?.clearContext()
+
         predictions = emptyList()
+        engineExecutor.execute {
+            val eng = nativeEngine
+            if (isCantoneseMode && currentBuffer.isNotEmpty() && first != null) {
+                eng?.commitCandidate(currentBuffer, 0)
+            }
+            eng?.clearContext()
+        }
     }
 
     private fun handleCandidateClick(index: Int, item: CandidateItem) {
         val ic = currentInputConnection ?: return
-        val engine = nativeEngine
+        val seq = querySeq.incrementAndGet()
 
         if (inputBuffer.isEmpty()) {
-            // Bigram 語境聯想詞直接上屏
+            // Bigram 語境聯想詞直接上屏，並通知引擎推進 last_committed_word 以更新下一層聯想
             ic.commitText(item.word, 1)
-            predictions = engine?.getPredictions(16).orEmpty()
+            engineExecutor.execute {
+                val eng = nativeEngine
+                eng?.commitPrediction(item.word, item.matchedCode)
+                val preds = eng?.getPredictions(16).orEmpty()
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer.isEmpty() && !isDestroyed) {
+                        predictions = preds
+                    }
+                }
+            }
             return
         }
 
         val currentBuffer = inputBuffer
-        val committedWord = engine?.commitCandidate(currentBuffer, index)
-            ?.takeIf { it.isNotEmpty() }
-            ?: item.word
-
         val consumed = item.consumedChars.coerceIn(0, currentBuffer.length)
+        val remaining = if (consumed in 1 until currentBuffer.length) {
+            currentBuffer.substring(consumed)
+        } else {
+            ""
+        }
 
         ic.beginBatchEdit()
-        ic.commitText(committedWord, 1)
-        if (consumed in 1 until currentBuffer.length) {
-            // 剝洋蔥式部分選字：僅切除前綴並重新解碼剩餘拼音
-            inputBuffer = currentBuffer.substring(consumed)
-            val remainingFormatted =
-                engine?.formatPinyin(inputBuffer)?.ifEmpty { inputBuffer } ?: inputBuffer
-            segmentedPinyin = remainingFormatted
-            candidates = engine?.getCandidates(inputBuffer, 60).orEmpty()
+        ic.commitText(item.word, 1)
+        if (remaining.isNotEmpty()) {
+            // 剝洋蔥式部分選字：立即更新剩餘拼音並於背景重新解碼
+            inputBuffer = remaining
+            segmentedPinyin = remaining
             predictions = emptyList()
-            ic.setComposingText(remainingFormatted, 1)
+            ic.setComposingText(remaining, 1)
         } else {
             inputBuffer = ""
             segmentedPinyin = ""
             candidates = emptyList()
-            predictions = engine?.getPredictions(16).orEmpty()
+            ic.finishComposingText()
         }
         ic.endBatchEdit()
+
+        engineExecutor.execute {
+            val eng = nativeEngine
+            eng?.commitCandidate(currentBuffer, index)
+            if (remaining.isNotEmpty()) {
+                val res = eng?.query(remaining, 60)
+                    ?: QueryResult(segmented = remaining, candidates = emptyList())
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer == remaining && !isDestroyed) {
+                        segmentedPinyin = res.segmented.ifEmpty { remaining }
+                        candidates = res.candidates
+                        currentInputConnection?.setComposingText(segmentedPinyin, 1)
+                    }
+                }
+            } else {
+                val preds = eng?.getPredictions(16).orEmpty()
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer.isEmpty() && !isDestroyed) {
+                        predictions = preds
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleForgetCandidate(item: CandidateItem) {
+        val snapshot = inputBuffer
+        val codeToRemove = if (item.matchedCode.isNotEmpty()) item.matchedCode else snapshot
+        val seq = querySeq.incrementAndGet()
+
+        engineExecutor.execute {
+            val eng = nativeEngine
+            eng?.removeUserWord(codeToRemove, item.word)
+            if (snapshot.isNotEmpty() && snapshot != codeToRemove) {
+                eng?.removeUserWord(snapshot, item.word)
+            }
+            if (snapshot.isNotEmpty()) {
+                val res = eng?.query(snapshot, 60)
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer == snapshot && !isDestroyed && res != null) {
+                        segmentedPinyin = res.segmented.ifEmpty { snapshot }
+                        candidates = res.candidates
+                    }
+                }
+            } else {
+                val preds = eng?.getPredictions(16).orEmpty()
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer.isEmpty() && !isDestroyed) {
+                        predictions = preds
+                    }
+                }
+            }
+        }
     }
 
     private fun handleToggleLanguage() {
         val ic = currentInputConnection
+        querySeq.incrementAndGet()
         if (isCantoneseMode && inputBuffer.isNotEmpty()) {
             // 切換至英文直通模式時，保留已敲下的原始字母並上屏
+            ic?.beginBatchEdit()
             ic?.commitText(inputBuffer, 1)
+            ic?.finishComposingText()
+            ic?.endBatchEdit()
             inputBuffer = ""
             segmentedPinyin = ""
             candidates = emptyList()
         }
         isCantoneseMode = !isCantoneseMode
+        if (!isSpecialFieldOverride) {
+            userPreferredCantoneseMode = isCantoneseMode
+        }
         if (!isCantoneseMode && isEnSentenceMode) {
             isEnSentenceMode = false
-            nativeEngine?.setEnSentenceMode(false)
+            engineExecutor.execute { nativeEngine?.setEnSentenceMode(false) }
         }
-        nativeEngine?.clearContext()
         predictions = emptyList()
+        engineExecutor.execute { nativeEngine?.clearContext() }
     }
 
     private fun handleToggleOutputMode() {
-        isWrittenMode = !isWrittenMode
-        nativeEngine?.setOutputMode(isWrittenMode)
+        val newMode = !isWrittenMode
+        isWrittenMode = newMode
+        engineExecutor.execute {
+            nativeEngine?.setOutputMode(newMode)
+        }
         if (inputBuffer.isNotEmpty()) {
             refreshCompositionAndCandidates()
         }
@@ -456,8 +725,12 @@ class CantoneseIMEService :
 
     private fun handleToggleEnSentenceMode() {
         val ic = currentInputConnection
+        querySeq.incrementAndGet()
         if (inputBuffer.isNotEmpty()) {
+            ic?.beginBatchEdit()
             ic?.commitText(inputBuffer, 1)
+            ic?.finishComposingText()
+            ic?.endBatchEdit()
             inputBuffer = ""
             segmentedPinyin = ""
             candidates = emptyList()
@@ -465,40 +738,83 @@ class CantoneseIMEService :
         if (!isCantoneseMode) {
             isCantoneseMode = true
         }
-        isEnSentenceMode = !isEnSentenceMode
-        nativeEngine?.setEnSentenceMode(isEnSentenceMode)
-        nativeEngine?.clearContext()
+        val newEnMode = !isEnSentenceMode
+        isEnSentenceMode = newEnMode
         predictions = emptyList()
+        engineExecutor.execute {
+            nativeEngine?.setEnSentenceMode(newEnMode)
+            nativeEngine?.clearContext()
+        }
+    }
+
+    private fun handleSwitchToNextIme() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val switched = switchToNextInputMethod(false)
+            if (!switched) {
+                handleShowImePicker()
+            }
+        } else {
+            handleShowImePicker()
+        }
+    }
+
+    private fun handleShowImePicker() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showInputMethodPicker()
     }
 
     private fun clearCurrentBuffer() {
+        querySeq.incrementAndGet()
         inputBuffer = ""
         segmentedPinyin = ""
         candidates = emptyList()
+        predictions = emptyList()
         currentInputConnection?.let { ic ->
             ic.beginBatchEdit()
             ic.setComposingText("", 1)
             ic.finishComposingText()
             ic.endBatchEdit()
         }
-        nativeEngine?.clearContext()
-        predictions = emptyList()
+        engineExecutor.execute {
+            nativeEngine?.clearContext()
+        }
     }
 
     private fun refreshCompositionAndCandidates() {
-        val engine = nativeEngine
-        if (inputBuffer.isEmpty()) {
+        val snapshot = inputBuffer
+        val seq = querySeq.incrementAndGet()
+        if (snapshot.isEmpty()) {
             segmentedPinyin = ""
             candidates = emptyList()
             currentInputConnection?.finishComposingText()
-            predictions = engine?.getPredictions(16).orEmpty()
+            engineExecutor.execute {
+                val preds = nativeEngine?.getPredictions(16).orEmpty()
+                mainHandler.post {
+                    if (querySeq.get() == seq && inputBuffer.isEmpty() && !isDestroyed) {
+                        predictions = preds
+                    }
+                }
+            }
             return
         }
 
-        val formatted = engine?.formatPinyin(inputBuffer)?.ifEmpty { inputBuffer } ?: inputBuffer
-        segmentedPinyin = formatted
-        candidates = engine?.getCandidates(inputBuffer, 60).orEmpty()
         predictions = emptyList()
-        currentInputConnection?.setComposingText(formatted, 1)
+        if (segmentedPinyin.isEmpty()) {
+            segmentedPinyin = snapshot
+        }
+        currentInputConnection?.setComposingText(snapshot, 1)
+
+        engineExecutor.execute {
+            val res = nativeEngine?.query(snapshot, 60)
+                ?: QueryResult(segmented = snapshot, candidates = emptyList())
+            mainHandler.post {
+                if (querySeq.get() == seq && inputBuffer == snapshot && !isDestroyed) {
+                    val formatted = res.segmented.ifEmpty { snapshot }
+                    segmentedPinyin = formatted
+                    candidates = res.candidates
+                    currentInputConnection?.setComposingText(formatted, 1)
+                }
+            }
+        }
     }
 }

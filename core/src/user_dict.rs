@@ -4,7 +4,7 @@
 //! 1. Unigram 個人選字詞頻與最後使用時間記憶 (`user_unigrams`)
 //! 2. Bigram 前後字上下文連帶記憶 (`user_bigrams`)
 //! 3. 兩階段自造詞觀察與轉正 (`observe_custom_phrase`)，同時支援無聲調全拼 (`input_code`) 與首字母簡拼 (`abbr_code`)
-//! 4. 誤選記憶詞條刪除（後悔刪除機制）
+//! 4. 誤選記憶詞條刪除（後悔刪除機制）、觀察期過期清理與跨裝置 TSV 匯出／匯入
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,11 +18,16 @@ use crate::phonetics::{expand_phonetic_queries, sanitize_input};
 /// 單調遞增的時間戳產生器，確保即使在同一微秒內連續選字，`last_used` 亦嚴格遞增
 static MONOTONIC_TS: AtomicI64 = AtomicI64::new(0);
 
-fn next_timestamp() -> i64 {
-    let now_micros = SystemTime::now()
+/// 取得當前 UNIX 微秒時間戳（供計算時間衰減與清理過期觀察詞條使用）
+pub fn current_unix_micros() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
-        .unwrap_or(1);
+        .unwrap_or(1)
+}
+
+fn next_timestamp() -> i64 {
+    let now_micros = current_unix_micros();
 
     let mut current = MONOTONIC_TS.load(Ordering::Relaxed);
     loop {
@@ -67,7 +72,8 @@ pub struct UserBigramEntry {
 /// 個人詞庫與語境記憶管理器 (`user_dict.db`)
 pub struct UserDict {
     conn: Connection,
-    /// 唯讀系統詞庫連線 (`cpime_dict.db`)，用於檢查詞組是否已存在於 `cantonese_dict` 及反查單字標準粵拼
+    /// 可選的獨立唯讀系統詞庫連線（僅當單獨使用 `UserDict` 且顯式呼叫 `set_sys_dict_path` 時才開啟；
+    /// 透過 `CpimeEngine` 運作時一律共享引擎自身的 `sys_conn`，避免重複開檔與重複快取）
     sys_conn: Option<Connection>,
     /// 個人詞庫檔案路徑（若為記憶體模式則為 `":memory:"`）
     db_path: PathBuf,
@@ -88,14 +94,9 @@ impl UserDict {
             Connection::open(path_ref)?
         };
 
-        let default_sys_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("cpime_dict.db");
-        let sys_conn = Self::open_readonly_sys_conn(&default_sys_path).ok();
-
         let dict = Self {
             conn,
-            sys_conn,
+            sys_conn: None,
             db_path: path_ref.to_path_buf(),
         };
         dict.init_schema()?;
@@ -117,11 +118,43 @@ impl UserDict {
         Self::open(":memory:")
     }
 
-    /// 綁定指定的唯讀系統詞庫路徑 (`cpime_dict.db`)
+    /// 顯式綁定指定的唯讀系統詞庫路徑 (`cpime_dict.db`)（供單獨使用 `UserDict` 時呼叫）
     pub fn set_sys_dict_path<P: AsRef<Path>>(&mut self, sys_db_path: P) {
         if let Ok(c) = Self::open_readonly_sys_conn(sys_db_path.as_ref()) {
             self.sys_conn = Some(c);
         }
+    }
+
+    /// 供測試或診斷檢視底層連線（例如檢查 `EXPLAIN QUERY PLAN` 索引使用情況）
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// 開啟 SQLite Savepoint 以將多次個人詞庫寫入合併為單一交易
+    pub fn begin_savepoint(&self) -> bool {
+        self.conn.execute_batch("SAVEPOINT cpime_tx;").is_ok()
+    }
+
+    /// 提交先前建立的 SQLite Savepoint（若失敗則自動回滾）
+    pub fn release_savepoint(&self) {
+        if self.conn.execute_batch("RELEASE SAVEPOINT cpime_tx;").is_err() {
+            let _ = self
+                .conn
+                .execute_batch("ROLLBACK TO SAVEPOINT cpime_tx; RELEASE SAVEPOINT cpime_tx;");
+        }
+    }
+
+    /// 在單一 SQLite Savepoint 交易內執行批次個人詞庫操作
+    pub fn run_in_savepoint<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Self) -> R,
+    {
+        let active = self.begin_savepoint();
+        let result = f(self);
+        if active {
+            self.release_savepoint();
+        }
+        result
     }
 
     fn open_readonly_sys_conn(path_ref: &Path) -> SqlResult<Connection> {
@@ -145,11 +178,13 @@ impl UserDict {
         })
     }
 
-    /// 啟用 WAL 模式並自動建立 `user_unigrams`（含 `abbr_code` 與 `is_custom`）、`user_bigrams` 資料表與查詢索引
+    /// 啟用 WAL 模式並自動建立 `user_unigrams`（含 `abbr_code` 與 `is_custom`）、`user_bigrams` 資料表與覆蓋查詢索引
     fn init_schema(&self) -> SqlResult<()> {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 1000;
+             PRAGMA temp_store = MEMORY;
 
              CREATE TABLE IF NOT EXISTS user_unigrams (
                  input_code TEXT,
@@ -182,9 +217,10 @@ impl UserDict {
         );
 
         self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_user_uni_code ON user_unigrams (input_code);
+            "DROP INDEX IF EXISTS idx_user_uni_code;
+             DROP INDEX IF EXISTS idx_user_bi_lookup;
              CREATE INDEX IF NOT EXISTS idx_user_uni_abbr ON user_unigrams (abbr_code);
-             CREATE INDEX IF NOT EXISTS idx_user_bi_lookup ON user_bigrams (prev_word, next_code);",
+             CREATE INDEX IF NOT EXISTS idx_user_bi_next_code ON user_bigrams (next_code, prev_word, zh_word);",
         )?;
 
         // 從既有資料中同步最大時間戳，確保重啟後時間戳依然嚴格單調遞增
@@ -212,13 +248,17 @@ impl UserDict {
         Ok(())
     }
 
-    /// 檢查指定詞彙是否已經存在於系統詞庫 `cantonese_dict` 中
-    pub fn exists_in_cantonese_dict(&self, zh_word: &str) -> bool {
+    /// 檢查指定詞彙是否已經存在於系統詞庫 `cantonese_dict` 中（優先使用傳入的外部系統連線）
+    pub fn exists_in_cantonese_dict_with_conn(
+        &self,
+        zh_word: &str,
+        external_sys_conn: Option<&Connection>,
+    ) -> bool {
         let word = zh_word.trim();
         if word.is_empty() {
             return false;
         }
-        let Some(ref sys) = self.sys_conn else {
+        let Some(sys) = external_sys_conn.or(self.sys_conn.as_ref()) else {
             return false;
         };
         if let Ok(mut stmt) = sys.prepare_cached(
@@ -233,16 +273,19 @@ impl UserDict {
         false
     }
 
+    /// 檢查指定詞彙是否已經存在於系統詞庫 `cantonese_dict` 中
+    pub fn exists_in_cantonese_dict(&self, zh_word: &str) -> bool {
+        self.exists_in_cantonese_dict_with_conn(zh_word, None)
+    }
+
     /// 反查單字在系統詞庫 `cantonese_dict` 中的標準無聲調全拼 (`toneless`) 與聲母簡拼 (`abbr`)
-    /// 若使用者是用簡拼（如 `h` 選「興」），會自動還原為標準全拼 `("hing", "h")`
-    pub fn lookup_canonical_char_phonetics(
+    pub fn lookup_canonical_char_phonetics_with_conn(
         &self,
         ch: char,
         hint_input: &str,
+        external_sys_conn: Option<&Connection>,
     ) -> Option<(String, String)> {
-        let Some(ref sys) = self.sys_conn else {
-            return None;
-        };
+        let sys = external_sys_conn.or(self.sys_conn.as_ref())?;
         let word = ch.to_string();
         let cleaned_hint = sanitize_input(hint_input);
         let expanded_hints: Vec<String> = expand_phonetic_queries(&cleaned_hint)
@@ -277,6 +320,15 @@ impl UserDict {
             }
         }
         first_match
+    }
+
+    /// 反查單字在系統詞庫 `cantonese_dict` 中的標準無聲調全拼 (`toneless`) 與聲母簡拼 (`abbr`)
+    pub fn lookup_canonical_char_phonetics(
+        &self,
+        ch: char,
+        hint_input: &str,
+    ) -> Option<(String, String)> {
+        self.lookup_canonical_char_phonetics_with_conn(ch, hint_input, None)
     }
 
     /// 記錄使用者選字行為：
@@ -332,23 +384,20 @@ impl UserDict {
         Ok(())
     }
 
-    /// 兩階段觀察與合成使用者自造詞：
-    /// - 先檢查 `zh_phrase` 是否已經存在於系統詞庫 `cantonese_dict` 中，若已存在則無須重複造詞（直接依一般 Unigram 加分即可，並回傳 `false`）。
-    /// - 若為全新詞彙：
-    ///   * 第 1 次呼叫時寫入 `user_unigrams (input_code=toneless, abbr_code=abbr, zh_word=zh_phrase, freq=1, is_custom=1)`，回傳 `false`；
-    ///   * 當第 2 次呼叫（`freq >= 2`）時正式啟用並回傳 `true`，此後在 `get_candidates` 查詢 `toneless` 或 `abbr` 時給予 `+5500` 的自造詞專屬加分。
+    /// 兩階段觀察與合成使用者自造詞（回傳是否轉正）
     pub fn observe_custom_phrase(&self, toneless: &str, abbr: &str, zh_phrase: &str) -> bool {
         self.observe_custom_phrase_with_freq(toneless, abbr, zh_phrase)
             .map(|(promoted, _)| promoted)
             .unwrap_or(false)
     }
 
-    /// 兩階段觀察與合成使用者自造詞（回傳 `Some((是否已達 freq >= 2 正式啟用, 最新 freq))`，若已存在於系統詞庫或無效則回傳 `None`）
-    pub fn observe_custom_phrase_with_freq(
+    /// 兩階段觀察與合成使用者自造詞（共用外部系統詞庫連線版本；已存在系統詞庫時直接略過不再污染 Unigram）
+    pub fn observe_custom_phrase_with_conn(
         &self,
         toneless: &str,
         abbr: &str,
         zh_phrase: &str,
+        external_sys_conn: Option<&Connection>,
     ) -> Option<(bool, i32)> {
         let phrase = zh_phrase.trim();
         let clean_toneless = sanitize_input(toneless);
@@ -357,10 +406,8 @@ impl UserDict {
             return None;
         }
 
-        // 1. 先檢查 zh_phrase 是否已經存在於系統詞庫 cantonese_dict 中
-        if self.exists_in_cantonese_dict(phrase) {
-            // 已存在於系統詞庫中，無須重複造詞，直接依一般 Unigram 加分即可
-            self.record_selection(&clean_toneless, phrase, None);
+        // 1. 先檢查 zh_phrase 是否已經存在於系統詞庫 cantonese_dict 中；若已存在則不造詞也不順手刷入 Unigram
+        if self.exists_in_cantonese_dict_with_conn(phrase, external_sys_conn) {
             return None;
         }
 
@@ -387,6 +434,16 @@ impl UserDict {
             .unwrap_or(1);
 
         Some((current_freq >= 2, current_freq))
+    }
+
+    /// 兩階段觀察與合成使用者自造詞（使用內部綁定之 `sys_conn`）
+    pub fn observe_custom_phrase_with_freq(
+        &self,
+        toneless: &str,
+        abbr: &str,
+        zh_phrase: &str,
+    ) -> Option<(bool, i32)> {
+        self.observe_custom_phrase_with_conn(toneless, abbr, zh_phrase, None)
     }
 
     /// 直接將使用者自造詞正式寫入並啟用（設定 `freq >= 2, is_custom = 1`，同時支援全拼 `toneless_code` 與簡拼 `abbr_code`）
@@ -437,20 +494,132 @@ impl UserDict {
             &cleaned
         };
         let word = zh_word.trim();
+        if word.is_empty() {
+            return Ok(());
+        }
 
-        self.conn.execute(
-            "DELETE FROM user_unigrams WHERE (input_code = ?1 OR abbr_code = ?1) AND zh_word = ?2",
-            params![code, word],
-        )?;
-        self.conn.execute(
-            "DELETE FROM user_bigrams WHERE next_code = ?1 AND zh_word = ?2",
-            params![code, word],
-        )?;
+        if code.is_empty() {
+            self.conn.execute(
+                "DELETE FROM user_unigrams WHERE zh_word = ?1",
+                params![word],
+            )?;
+            self.conn.execute(
+                "DELETE FROM user_bigrams WHERE zh_word = ?1",
+                params![word],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM user_unigrams WHERE (input_code = ?1 OR abbr_code = ?1) AND zh_word = ?2",
+                params![code, word],
+            )?;
+            self.conn.execute(
+                "DELETE FROM user_bigrams WHERE next_code = ?1 AND zh_word = ?2",
+                params![code, word],
+            )?;
+        }
         Ok(())
     }
 
+    /// 清理超過 `max_age_days` 天仍處於觀察期 (`is_custom = 1 AND freq = 1`) 的孤立自造詞草稿，避免個人資料庫無止境膨脹
+    pub fn prune_stale_staging(&self, max_age_days: u64) -> usize {
+        let now_micros = current_unix_micros();
+        let cutoff = now_micros.saturating_sub((max_age_days as i64) * 86_400 * 1_000_000);
+        self.conn
+            .execute(
+                "DELETE FROM user_unigrams WHERE is_custom = 1 AND freq <= 1 AND last_used > 0 AND last_used < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0)
+    }
+
+    /// 匯出個人詞庫 (`user_unigrams`) 為跨裝置可攜 TSV 純文字格式：`zh_word\tinput_code\tabbr_code\tfreq\tis_custom`
+    pub fn export_tsv(&self) -> String {
+        let mut out = String::from("# CPIME-Next User Dictionary TSV v1\n");
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT zh_word, input_code, COALESCE(abbr_code, ''), freq, is_custom
+             FROM user_unigrams
+             WHERE is_custom = 0 OR freq >= 2
+             ORDER BY is_custom DESC, freq DESC, last_used DESC",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)?,
+                row.get::<_, i32>(4)?,
+            ))
+        }) {
+            for (zh_word, input_code, abbr_code, freq, is_custom) in rows.flatten() {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    zh_word, input_code, abbr_code, freq, is_custom
+                ));
+            }
+        }
+        out
+    }
+
+    /// 從跨裝置 TSV 純文字格式匯入個人詞條（於單一 Savepoint 內批次寫入，回傳成功匯入筆數）
+    pub fn import_tsv(&self, content: &str) -> usize {
+        let mut imported = 0usize;
+        let ts = next_timestamp();
+        self.run_in_savepoint(|dict| {
+            let Ok(mut stmt) = dict.conn.prepare_cached(
+                "INSERT INTO user_unigrams (input_code, abbr_code, zh_word, freq, last_used, is_custom)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(input_code, zh_word) DO UPDATE SET
+                     abbr_code = CASE WHEN ?2 != '' THEN ?2 ELSE user_unigrams.abbr_code END,
+                     freq = MAX(user_unigrams.freq, ?4),
+                     last_used = ?5,
+                     is_custom = MAX(user_unigrams.is_custom, ?6)",
+            ) else {
+                return;
+            };
+
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 2 {
+                    continue;
+                }
+                let zh_word = cols[0].trim();
+                let input_code = sanitize_input(cols[1]);
+                if zh_word.is_empty() || input_code.is_empty() {
+                    continue;
+                }
+                let abbr_code = cols
+                    .get(2)
+                    .map(|s| sanitize_input(s))
+                    .unwrap_or_default();
+                let freq = cols
+                    .get(3)
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(2)
+                    .max(1);
+                let is_custom = cols
+                    .get(4)
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(1)
+                    .clamp(0, 1);
+
+                if stmt
+                    .execute(params![input_code, abbr_code, zh_word, freq, ts, is_custom])
+                    .is_ok()
+                {
+                    imported += 1;
+                }
+            }
+        });
+        imported
+    }
+
     /// 查詢指定查詢碼（可為 `input_code` 全拼或 `abbr_code` 簡拼）下的所有已啟用個人 Unigram 記憶紀錄
-    /// 注意：兩階段自造詞 (`is_custom = 1`) 必須達到 `freq >= 2` 才會在此回傳並參與候選加權
     pub fn query_unigrams(&self, input_code: &str) -> Vec<UserUnigramEntry> {
         let mut entries = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare_cached(

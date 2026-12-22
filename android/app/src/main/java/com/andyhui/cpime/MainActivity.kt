@@ -1,14 +1,19 @@
 package com.andyhui.cpime
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,11 +27,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -34,19 +43,43 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var isImeEnabled by mutableStateOf(false)
+    private var prefs by mutableStateOf(ImePrefs())
+    private var dictStatusMessage by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         refreshImeEnabledStatus()
+        prefs = ImePrefs.load(applicationContext)
+
         setContent {
+            val exportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/tab-separated-values"),
+            ) { uri ->
+                if (uri != null) {
+                    exportUserDictToUri(uri)
+                }
+            }
+
+            val importLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri ->
+                if (uri != null) {
+                    importUserDictFromUri(uri)
+                }
+            }
+
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     primary = Color(0xFF3B82F6),
@@ -60,12 +93,24 @@ class MainActivity : ComponentActivity() {
                 ) {
                     SetupGuideScreen(
                         isImeEnabled = isImeEnabled,
+                        prefs = prefs,
+                        dictStatusMessage = dictStatusMessage,
+                        onUpdatePrefs = { updated ->
+                            prefs = updated
+                            ImePrefs.save(applicationContext, updated)
+                        },
                         onOpenImeSettings = {
                             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
                         },
                         onShowImePicker = {
                             val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
                             imm.showInputMethodPicker()
+                        },
+                        onExportDict = {
+                            exportLauncher.launch("cpime_user_dict.tsv")
+                        },
+                        onImportDict = {
+                            importLauncher.launch(arrayOf("text/*", "*/*"))
                         },
                     )
                 }
@@ -76,19 +121,82 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshImeEnabledStatus()
+        prefs = ImePrefs.load(applicationContext)
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun refreshImeEnabledStatus() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
         isImeEnabled = imm.enabledInputMethodList.any { it.packageName == packageName }
     }
+
+    private fun exportUserDictToUri(uri: Uri) {
+        dictStatusMessage = "正在匯出個人詞庫..."
+        ioExecutor.execute {
+            val status = try {
+                val paths = AssetHelper.ensureDatabasesReady(applicationContext)
+                val engine = NativeEngine.create(paths.sysDbPath, paths.userDbPath)
+                    ?: throw IllegalStateException("無法開啟詞庫引擎")
+                val tsv = try {
+                    engine.exportUserDict()
+                } finally {
+                    engine.close()
+                }
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(tsv.toByteArray(StandardCharsets.UTF_8))
+                } ?: throw IllegalStateException("無法開啟輸出檔案")
+                val lineCount = tsv.lineSequence().count { it.isNotBlank() && !it.startsWith("#") }
+                "已成功匯出 $lineCount 筆個人詞庫記錄 ✓"
+            } catch (e: Exception) {
+                "匯出失敗：${e.message ?: "未知錯誤"}"
+            }
+            runOnUiThread {
+                dictStatusMessage = status
+            }
+        }
+    }
+
+    private fun importUserDictFromUri(uri: Uri) {
+        dictStatusMessage = "正在匯入個人詞庫..."
+        ioExecutor.execute {
+            val status = try {
+                val tsv = contentResolver.openInputStream(uri)?.use { input ->
+                    input.readBytes().toString(StandardCharsets.UTF_8)
+                } ?: throw IllegalStateException("無法讀取選取檔案")
+                val paths = AssetHelper.ensureDatabasesReady(applicationContext)
+                val engine = NativeEngine.create(paths.sysDbPath, paths.userDbPath)
+                    ?: throw IllegalStateException("無法開啟詞庫引擎")
+                val imported = try {
+                    engine.importUserDict(tsv)
+                } finally {
+                    engine.close()
+                }
+                "已成功匯入 $imported 筆個人詞彙 ✓"
+            } catch (e: Exception) {
+                "匯入失敗：${e.message ?: "未知錯誤"}"
+            }
+            runOnUiThread {
+                dictStatusMessage = status
+            }
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SetupGuideScreen(
     isImeEnabled: Boolean,
+    prefs: ImePrefs,
+    dictStatusMessage: String?,
+    onUpdatePrefs: (ImePrefs) -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
+    onExportDict: () -> Unit,
+    onImportDict: () -> Unit,
 ) {
     var testText by remember { mutableStateOf("") }
 
@@ -166,6 +274,164 @@ private fun SetupGuideScreen(
                         color = Color(0xFF93C5FD),
                         fontSize = 15.sp,
                         modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
+        // 鍵盤體驗與模糊音設定
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "鍵盤手感與模糊音設定",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "按鍵震動回饋",
+                            color = Color(0xFFF8FAFC),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "開啟後按下按鍵與滑動游標提供即時觸感回饋",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = prefs.hapticsEnabled,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(hapticsEnabled = it)) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF2563EB)),
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "鍵盤按鍵高度",
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val heightOptions = listOf(
+                            0.90f to "緊湊",
+                            1.00f to "標準",
+                            1.12f to "舒適",
+                        )
+                        heightOptions.forEach { (scale, label) ->
+                            val selected = kotlin.math.abs(prefs.heightScale - scale) < 0.03f
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onUpdatePrefs(prefs.copy(heightScale = scale)) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF2563EB),
+                                    selectedLabelColor = Color.White,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "懶音／模糊音容錯開關",
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val fuzzyItems = listOf(
+                            Triple("n ↔ l 聲母", prefs.fuzzyNL) { v: Boolean -> prefs.copy(fuzzyNL = v) },
+                            Triple("ng ↔ 零聲母", prefs.fuzzyNgZero) { v: Boolean -> prefs.copy(fuzzyNgZero = v) },
+                            Triple("gw ↔ g", prefs.fuzzyGwG) { v: Boolean -> prefs.copy(fuzzyGwG = v) },
+                            Triple("kw ↔ k", prefs.fuzzyKwK) { v: Boolean -> prefs.copy(fuzzyKwK = v) },
+                            Triple("-n ↔ -ng", prefs.fuzzyNNg) { v: Boolean -> prefs.copy(fuzzyNNg = v) },
+                            Triple("-t ↔ -k", prefs.fuzzyTK) { v: Boolean -> prefs.copy(fuzzyTK = v) },
+                        )
+                        fuzzyItems.forEach { (label, enabled, updater) ->
+                            FilterChip(
+                                selected = enabled,
+                                onClick = { onUpdatePrefs(updater(!enabled)) },
+                                label = { Text(label, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF059669),
+                                    selectedLabelColor = Color.White,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 個人詞庫備份與還原
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "個人學習詞庫備份與還原 (TSV)",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "匯出或還原您的個人自造詞與選字詞頻記錄（純文字 TSV 格式，可與電腦版互通）。",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onExportDict,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("匯出 TSV", color = Color(0xFF93C5FD))
+                    }
+                    OutlinedButton(
+                        onClick = onImportDict,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("匯入 TSV", color = Color(0xFF34D399))
+                    }
+                }
+                if (!dictStatusMessage.isNullOrBlank()) {
+                    Text(
+                        text = dictStatusMessage,
+                        color = Color(0xFFFBBF24),
+                        fontSize = 12.sp,
                     )
                 }
             }

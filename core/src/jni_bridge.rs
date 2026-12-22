@@ -3,41 +3,54 @@
 //! 暴露 C ABI / JNI 函式給 Kotlin 前端呼叫，支援引擎生命週期管理、音節切分顯示、
 //! 候選詞查詢（JSON）、候選詞選取上屏（含個人學習與自造詞合成）、Bigram 聯想詞及口語/書面語切換。
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE};
 use jni::JNIEnv;
 use serde::Serialize;
 
 use crate::engine::{Candidate, CpimeEngine, OutputMode};
-use crate::phonetics::format_segmented_pinyin;
+use crate::phonetics::{format_segmented_pinyin, FuzzyConfig};
 
-/// JNI 回傳給 Android 前端之候選詞 JSON 結構（同時相容 snake_case 與 camelCase 欄位）
+/// JNI 回傳給 Android 前端之候選詞 JSON 結構（統一採用 camelCase 欄位）
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 struct JniCandidateDto {
     word: String,
     matched_code: String,
-    #[serde(rename = "matchedCode")]
-    matched_code_camel: String,
     consumed_chars: usize,
-    #[serde(rename = "consumedChars")]
-    consumed_chars_camel: usize,
     source: String,
     score: i32,
 }
 
 impl From<Candidate> for JniCandidateDto {
     fn from(c: Candidate) -> Self {
-        let matched = c.matched_code;
         Self {
             word: c.word,
-            matched_code: matched.clone(),
-            matched_code_camel: matched,
+            matched_code: c.matched_code,
             consumed_chars: c.consumed_chars,
-            consumed_chars_camel: c.consumed_chars,
             source: c.source.label().to_string(),
             score: c.score,
         }
     }
+}
+
+/// 單次 JNI 查詢綜合回應結構（同時回傳音節切分字串與候選詞陣列）
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct JniQueryResponseDto {
+    segmented: String,
+    candidates: Vec<JniCandidateDto>,
+}
+
+/// 輔助函式：將音節切分與候選詞序列化為 JSON 物件字串
+pub fn serialize_query_json(segmented: String, candidates: Vec<Candidate>) -> String {
+    let dto = JniQueryResponseDto {
+        segmented,
+        candidates: candidates.into_iter().map(JniCandidateDto::from).collect(),
+    };
+    serde_json::to_string(&dto)
+        .unwrap_or_else(|_| r#"{"segmented":"","candidates":[]}"#.to_string())
 }
 
 /// 輔助函式：安全將 `JString` 轉換為 Rust `String`
@@ -110,7 +123,7 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeInit(
 ) -> jlong {
     let sys_path = get_string(&mut env, &sys_db_path);
     let user_path = get_string(&mut env, &user_db_path);
-    init_engine_impl(&sys_path, &user_path)
+    catch_unwind(AssertUnwindSafe(|| init_engine_impl(&sys_path, &user_path))).unwrap_or(0)
 }
 
 /// 釋放 `CpimeEngine` 原生記憶體
@@ -120,11 +133,13 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeDestroy(
     _class: JClass,
     engine_ptr: jlong,
 ) {
-    if engine_ptr != 0 {
-        unsafe {
-            drop(Box::from_raw(engine_ptr as *mut CpimeEngine));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if engine_ptr != 0 {
+            unsafe {
+                drop(Box::from_raw(engine_ptr as *mut CpimeEngine));
+            }
         }
-    }
+    }));
 }
 
 /// 格式化連續無空格粵拼字串為帶單引號分隔的音節（如 `ngo'gam'jat`）
@@ -136,11 +151,12 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeFormatPinyin(
     input: JString,
 ) -> jstring {
     let raw = get_string(&mut env, &input);
-    let formatted = format_segmented_pinyin(&raw);
+    let formatted = catch_unwind(AssertUnwindSafe(|| format_segmented_pinyin(&raw)))
+        .unwrap_or_else(|_| raw);
     to_jstring(&mut env, &formatted)
 }
 
-/// 查詢候選詞並回傳 JSON 陣列（含 `word`, `consumed_chars`, `consumedChars`, `source`, `matched_code`, `matchedCode`, `score`）
+/// 查詢候選詞並回傳 JSON 陣列（含 `word`, `matchedCode`, `consumedChars`, `source`, `score`）
 #[no_mangle]
 pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeGetCandidatesJson(
     mut env: JNIEnv,
@@ -154,7 +170,7 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeGetCandidatesJs
         return to_jstring(&mut env, "[]");
     }
 
-    let json = unsafe {
+    let json = catch_unwind(AssertUnwindSafe(|| unsafe {
         match engine_ref(engine_ptr) {
             Some(engine) => {
                 let candidates = engine.lookup_with_limit(&raw, limit as usize);
@@ -162,7 +178,8 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeGetCandidatesJs
             }
             None => "[]".to_string(),
         }
-    };
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, &json)
 }
 
@@ -180,15 +197,34 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeCommitCandidate
         return to_jstring(&mut env, "");
     }
 
-    let committed = unsafe {
+    let committed = catch_unwind(AssertUnwindSafe(|| unsafe {
         match engine_mut(engine_ptr) {
             Some(engine) => engine
                 .commit_candidate(&raw, index as usize)
                 .unwrap_or_default(),
             None => String::new(),
         }
-    };
+    }))
+    .unwrap_or_default();
     to_jstring(&mut env, &committed)
+}
+
+/// 選中無碼聯想詞（BigramContext），更新 Bigram 次數與 `last_committed_word` 以推進下一層聯想
+#[no_mangle]
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeCommitPrediction(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine_ptr: jlong,
+    word: JString,
+    matched_code: JString,
+) {
+    let zh_word = get_string(&mut env, &word);
+    let code = get_string(&mut env, &matched_code);
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(engine) = engine_mut(engine_ptr) {
+            engine.commit_prediction(&zh_word, &code);
+        }
+    }));
 }
 
 /// 查詢 Bigram 語境聯想詞（當未輸入拼音且 `last_committed_word` 存在時）
@@ -203,7 +239,7 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeGetPredictionsJ
         return to_jstring(&mut env, "[]");
     }
 
-    let json = unsafe {
+    let json = catch_unwind(AssertUnwindSafe(|| unsafe {
         match engine_ref(engine_ptr) {
             Some(engine) => {
                 let preds = engine.get_predictions(limit as usize);
@@ -211,7 +247,8 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeGetPredictionsJ
             }
             None => "[]".to_string(),
         }
-    };
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, &json)
 }
 
@@ -223,7 +260,7 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeSetOutputMode(
     engine_ptr: jlong,
     is_written: jboolean,
 ) {
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(engine) = engine_mut(engine_ptr) {
             let mode = if is_written != JNI_FALSE {
                 OutputMode::Written
@@ -232,7 +269,7 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeSetOutputMode(
             };
             engine.set_output_mode(mode);
         }
-    }
+    }));
 }
 
 /// 切換英文整句直出廣東話模式（`true` = 啟用整句模式，`false` = 一般粵拼雙軌模式）
@@ -243,11 +280,11 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeSetEnSentenceMo
     engine_ptr: jlong,
     enabled: jboolean,
 ) {
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(engine) = engine_mut(engine_ptr) {
             engine.set_en_sentence_mode(enabled != JNI_FALSE);
         }
-    }
+    }));
 }
 
 /// 清空當前上下文並結算自造詞緩衝區
@@ -257,105 +294,147 @@ pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeClearContext(
     _class: JClass,
     engine_ptr: jlong,
 ) {
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(engine) = engine_mut(engine_ptr) {
             engine.clear_context();
         }
-    }
+    }));
 }
 
-// =========================================================================
-// GEMINI.md 第 9 節別名 JNI 入口（直接委派至核心實作，維持雙向名稱相容）
-// =========================================================================
-
+/// 取消當前上下文並切斷自造詞緩衝區而不結算寫入（供退格刪字等修正動作使用）
 #[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_initEngine(
-    env: JNIEnv,
-    class: JClass,
-    sys_db_path: JString,
-    user_db_path: JString,
-) -> jlong {
-    Java_com_andyhui_cpime_NativeEngine_nativeInit(env, class, sys_db_path, user_db_path)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_destroyEngine(
-    env: JNIEnv,
-    class: JClass,
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeCancelContext(
+    _env: JNIEnv,
+    _class: JClass,
     engine_ptr: jlong,
 ) {
-    Java_com_andyhui_cpime_NativeEngine_nativeDestroy(env, class, engine_ptr);
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(engine) = engine_mut(engine_ptr) {
+            engine.cancel_context();
+        }
+    }));
 }
 
+/// 單次查詢音節切分與候選詞，回傳 JSON 物件 `{"segmented":"...","candidates":[...]}`
 #[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_getSegmentedPinyin(
-    env: JNIEnv,
-    class: JClass,
-    engine_ptr: jlong,
-    input: JString,
-) -> jstring {
-    Java_com_andyhui_cpime_NativeEngine_nativeFormatPinyin(env, class, engine_ptr, input)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_getCandidatesJson(
-    env: JNIEnv,
-    class: JClass,
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeQuery(
+    mut env: JNIEnv,
+    _class: JClass,
     engine_ptr: jlong,
     input: JString,
     limit: jint,
 ) -> jstring {
-    Java_com_andyhui_cpime_NativeEngine_nativeGetCandidatesJson(env, class, engine_ptr, input, limit)
+    let raw = get_string(&mut env, &input);
+    let json = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let segmented = format_segmented_pinyin(&raw);
+        if limit <= 0 {
+            return serialize_query_json(segmented, Vec::new());
+        }
+        match engine_ref(engine_ptr) {
+            Some(engine) => {
+                let candidates = engine.lookup_with_limit(&raw, limit as usize);
+                serialize_query_json(segmented, candidates)
+            }
+            None => serialize_query_json(segmented, Vec::new()),
+        }
+    }))
+    .unwrap_or_else(|_| r#"{"segmented":"","candidates":[]}"#.to_string());
+    to_jstring(&mut env, &json)
 }
 
+/// 從個人學習詞庫移除指定詞彙（供長按候選詞遺忘使用）
 #[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_commitCandidate(
-    env: JNIEnv,
-    class: JClass,
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeRemoveUserWord(
+    mut env: JNIEnv,
+    _class: JClass,
     engine_ptr: jlong,
-    input: JString,
-    index: jint,
-) -> jstring {
-    Java_com_andyhui_cpime_NativeEngine_nativeCommitCandidate(env, class, engine_ptr, input, index)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_getPredictionsJson(
-    env: JNIEnv,
-    class: JClass,
-    engine_ptr: jlong,
-    limit: jint,
-) -> jstring {
-    Java_com_andyhui_cpime_NativeEngine_nativeGetPredictionsJson(env, class, engine_ptr, limit)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_setOutputMode(
-    env: JNIEnv,
-    class: JClass,
-    engine_ptr: jlong,
-    is_written: jboolean,
+    input_code: JString,
+    zh_word: JString,
 ) {
-    Java_com_andyhui_cpime_NativeEngine_nativeSetOutputMode(env, class, engine_ptr, is_written);
+    let code = get_string(&mut env, &input_code);
+    let word = get_string(&mut env, &zh_word);
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(engine) = engine_ref(engine_ptr) {
+            engine.remove_user_word(&code, &word);
+        }
+    }));
 }
 
+/// 設定隱私／無痕模式（密碼欄位等情境啟用後停止寫入個人學習詞庫）
 #[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_setEnSentenceMode(
-    env: JNIEnv,
-    class: JClass,
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeSetIncognitoMode(
+    _env: JNIEnv,
+    _class: JClass,
     engine_ptr: jlong,
     enabled: jboolean,
 ) {
-    Java_com_andyhui_cpime_NativeEngine_nativeSetEnSentenceMode(env, class, engine_ptr, enabled);
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(engine) = engine_mut(engine_ptr) {
+            engine.set_incognito_mode(enabled != JNI_FALSE);
+        }
+    }));
 }
 
+/// 更新模糊音開關設定
 #[no_mangle]
-pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_clearContext(
-    env: JNIEnv,
-    class: JClass,
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeSetFuzzyConfig(
+    _env: JNIEnv,
+    _class: JClass,
     engine_ptr: jlong,
+    n_l: jboolean,
+    ng_zero: jboolean,
+    gw_g: jboolean,
+    kw_k: jboolean,
+    n_ng: jboolean,
+    t_k: jboolean,
 ) {
-    Java_com_andyhui_cpime_NativeEngine_nativeClearContext(env, class, engine_ptr);
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(engine) = engine_mut(engine_ptr) {
+            engine.set_fuzzy_config(FuzzyConfig {
+                n_l: n_l != JNI_FALSE,
+                ng_zero: ng_zero != JNI_FALSE,
+                gw_g: gw_g != JNI_FALSE,
+                kw_k: kw_k != JNI_FALSE,
+                n_ng: n_ng != JNI_FALSE,
+                t_k: t_k != JNI_FALSE,
+            });
+        }
+    }));
+}
+
+/// 匯出個人學習詞庫為 TSV 字串
+#[no_mangle]
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeExportUserDict(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine_ptr: jlong,
+) -> jstring {
+    let tsv = catch_unwind(AssertUnwindSafe(|| unsafe {
+        match engine_ref(engine_ptr) {
+            Some(engine) => engine.export_user_dict_tsv(),
+            None => String::new(),
+        }
+    }))
+    .unwrap_or_default();
+    to_jstring(&mut env, &tsv)
+}
+
+/// 匯入 TSV 個人學習詞庫字串，回傳成功匯入筆數
+#[no_mangle]
+pub extern "system" fn Java_com_andyhui_cpime_NativeEngine_nativeImportUserDict(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine_ptr: jlong,
+    tsv: JString,
+) -> jint {
+    let tsv_str = get_string(&mut env, &tsv);
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        match engine_ref(engine_ptr) {
+            Some(engine) => engine.import_user_dict_tsv(&tsv_str) as jint,
+            None => 0,
+        }
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -382,16 +461,24 @@ mod tests {
             },
         ];
 
-        let json_str = serialize_candidates_json(candidates);
+        let json_str = serialize_candidates_json(candidates.clone());
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("JSON 解析應成功");
         let arr = parsed.as_array().expect("應為 JSON 陣列");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["word"], "今日");
-        assert_eq!(arr[0]["consumed_chars"], 6);
+        assert_eq!(arr[0]["matchedCode"], "gam1 jat6");
         assert_eq!(arr[0]["consumedChars"], 6);
+        assert!(arr[0].get("consumed_chars").is_none(), "應只保留 camelCase 欄位");
         assert_eq!(arr[0]["source"], "粵拼");
         assert_eq!(arr[1]["word"], "太陽");
         assert_eq!(arr[1]["source"], "英文反查");
+
+        let query_json = serialize_query_json("gam'jat".to_string(), candidates);
+        let query_parsed: serde_json::Value =
+            serde_json::from_str(&query_json).expect("query JSON 解析應成功");
+        assert_eq!(query_parsed["segmented"], "gam'jat");
+        assert_eq!(query_parsed["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(query_parsed["candidates"][0]["word"], "今日");
     }
 
     #[test]
@@ -406,7 +493,7 @@ mod tests {
             let cands = engine.lookup_with_limit("sun", 5);
             let json = serialize_candidates_json(cands);
             assert!(json.contains("\"word\":\"新\""));
-            assert!(json.contains("\"consumed_chars\":3"));
+            assert!(json.contains("\"consumedChars\":3"));
             drop(Box::from_raw(ptr as *mut CpimeEngine));
         }
 

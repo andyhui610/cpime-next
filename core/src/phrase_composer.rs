@@ -2,17 +2,20 @@
 //!
 //! 實作 `GEMINI.md` 第 5 節規範之「智慧自造詞自動合成（Auto-Phrase Composition）」演算法：
 //! 1. 內建 `CANTONESE_STOPWORDS` 廣東話高頻虛詞、語氣詞、代名詞與結構字過濾表。
-//! 2. 維護最多 4 個實詞單字的滑動視窗 `buffer: Vec<CharToken>`。
-//! 3. 支援超過 `4000ms` 自動斷詞、遇到廣東話虛詞時立即結算前序緩衝區並阻擋虛詞入列、
-//!    以及選中英文反查詞/多字詞/Backspace 時透過 `break_sequence()` 切斷序列。
-//! 4. 結合 `UserDict::observe_custom_phrase` 實作兩階段自造詞觀察（1 次暫存觀察、2 次正式轉正）。
+//! 2. 維護最多 4 個實詞漢字的滑動視窗 `buffer: Vec<CharToken>`，支援單字與多字詞組合造詞（如「陳 + 大文」「香港 + 仔」）。
+//! 3. 優先使用候選詞實際帶有的 `matched_code` 音節去聲調還原讀音（避免「行」「長」「重」等多音字反查誤判），再輔以系統詞庫反查。
+//! 4. 支援超過 `4000ms` 自動斷詞、遇到廣東話虛詞時立即結算前序緩衝區並阻擋虛詞入列、
+//!    以及選中英文反查詞/長詞/Backspace 時透過 `break_sequence()` 切斷序列。
+//! 5. 結合 `UserDict::observe_custom_phrase_with_conn` 實作兩階段自造詞觀察（1 次暫存觀察、2 次正式轉正）。
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::phonetics::sanitize_input;
+use rusqlite::Connection;
+
+use crate::phonetics::{sanitize_input, segment_hybrid_syllables, SyllableKind};
 use crate::user_dict::UserDict;
 
-/// 滑動視窗最大單字容量（2~4 字自造詞）
+/// 滑動視窗最大漢字容量（2~4 字自造詞）
 pub const MAX_BUFFER_LEN: usize = 4;
 
 /// 連續選字最大允許時間間隔（毫秒），超過則視為不同輸入片段並先結算清空舊緩衝區
@@ -79,7 +82,7 @@ pub struct PhraseCompositionEvent {
 /// 智慧自造詞滑動視窗合成器
 #[derive(Debug, Clone, Default)]
 pub struct PhraseComposer {
-    /// 當前連續實詞單字滑動視窗（上限 4 個字）
+    /// 當前連續實詞漢字滑動視窗（上限 4 個字）
     pub buffer: Vec<CharToken>,
     /// 記錄 `buffer` 中已完成後綴子序列觀察的進度索引，避免 `flush()` 時重複計算同一組字
     settled_len: usize,
@@ -114,91 +117,210 @@ impl PhraseComposer {
         timestamp_ms: u64,
         user_dict: &mut UserDict,
     ) -> Vec<PhraseCompositionEvent> {
+        let mut s = [0u8; 4];
+        let word = ch.encode_utf8(&mut s);
+        self.on_word_selected_at(
+            word,
+            fallback_code,
+            hint_input,
+            timestamp_ms,
+            user_dict,
+            None,
+        )
+    }
+
+    /// 當使用者選中 1~3 字粵拼詞彙時呼叫（支援單字與「陳 + 大文」「香港 + 仔」等多字詞組合造詞，並共享外部系統詞庫連線）
+    pub fn on_word_selected(
+        &mut self,
+        word: &str,
+        matched_code: &str,
+        hint_input: &str,
+        user_dict: &mut UserDict,
+        sys_conn: Option<&Connection>,
+    ) -> Vec<PhraseCompositionEvent> {
+        let now_ms = current_timestamp_ms();
+        self.on_word_selected_at(word, matched_code, hint_input, now_ms, user_dict, sys_conn)
+    }
+
+    /// 當使用者選中 1~3 字粵拼詞彙時呼叫（可指定時間戳與共享系統詞庫連線）
+    pub fn on_word_selected_at(
+        &mut self,
+        word: &str,
+        matched_code: &str,
+        hint_input: &str,
+        timestamp_ms: u64,
+        user_dict: &mut UserDict,
+        sys_conn: Option<&Connection>,
+    ) -> Vec<PhraseCompositionEvent> {
         self.last_events.clear();
 
-        // 1. 若距離上一個字超過 4000ms，先呼叫 flush() 結算並清空舊緩衝區
+        // 1. 若距離上一個詞超過 4000ms，先結算並清空舊緩衝區
         if let Some(prev_token) = self.buffer.last() {
             if timestamp_ms.saturating_sub(prev_token.timestamp_ms) > MAX_CHAR_INTERVAL_MS {
-                let mut flushed_events = self.flush(user_dict);
+                let mut flushed_events = self.flush_with_conn(user_dict, sys_conn);
                 self.last_events.append(&mut flushed_events);
             }
         }
 
-        // 2. 若該單字為標點/非漢字或屬於 CANTONESE_STOPWORDS，立即呼叫 flush() 結算前序緩衝區並清空（不將虛詞放入緩衝區）
-        if !is_cjk_ideograph(ch) || is_cantonese_stopword(ch) {
-            let mut flushed_events = self.flush(user_dict);
+        let chars: Vec<char> = word.trim().chars().collect();
+        if chars.is_empty()
+            || chars.len() >= MAX_BUFFER_LEN
+            || chars
+                .iter()
+                .any(|&c| !is_cjk_ideograph(c) || is_cantonese_stopword(c))
+        {
+            let mut flushed_events = self.flush_with_conn(user_dict, sys_conn);
             self.last_events.append(&mut flushed_events);
             return self.last_events.clone();
         }
 
-        // 3. 若為一般實詞單字，反查其在系統詞庫中的標準無聲調粵拼（如簡拼 "h" 選「興」還原為 "hing"）
-        let (toneless, abbr) = user_dict
-            .lookup_canonical_char_phonetics(ch, hint_input)
-            .unwrap_or_else(|| {
-                let fb = sanitize_input(fallback_code);
-                let clean = if !fb.is_empty() {
-                    fb
-                } else {
-                    sanitize_input(hint_input)
-                };
-                let first_char = clean
+        // 2. 提取詞內每個漢字的標準無聲調粵拼（優先採用 matched_code 的帶調空格音節以正確處理多音字）
+        let spaced_syllables: Vec<String> = matched_code
+            .split_whitespace()
+            .map(sanitize_input)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let hint_syllables: Vec<String> = if spaced_syllables.len() == chars.len() {
+            spaced_syllables
+        } else if chars.len() == 1 {
+            let clean_hint = sanitize_input(hint_input);
+            let clean_matched = sanitize_input(matched_code);
+            // 僅當 matched_code 本身為完整讀音（非單字母簡拼，或實際音節就是完整）時優先採用
+            if clean_matched.len() >= 2 {
+                vec![clean_matched]
+            } else if clean_hint.len() >= 2 {
+                vec![clean_hint]
+            } else {
+                Vec::new()
+            }
+        } else {
+            let spans = segment_hybrid_syllables(hint_input);
+            if spans.len() == chars.len()
+                && spans
+                    .iter()
+                    .all(|sp| matches!(sp.kind, SyllableKind::Full(_)))
+            {
+                spans
+                    .into_iter()
+                    .map(|sp| sp.normalized_jyutping)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let mut new_tokens = Vec::with_capacity(chars.len());
+        for (idx, &ch) in chars.iter().enumerate() {
+            let resolved = if let Some(syl) = hint_syllables.get(idx) {
+                let first_char = syl
                     .chars()
                     .next()
                     .map(|c| c.to_string())
                     .unwrap_or_default();
-                (clean, first_char)
-            });
+                if syl.len() >= 2 || syl == "m" {
+                    Some((syl.clone(), first_char))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-        if toneless.is_empty() {
-            self.break_sequence();
-            return Vec::new();
+            let (toneless, abbr) = resolved
+                .or_else(|| {
+                    let single_hint = if chars.len() == 1 { hint_input } else { "" };
+                    user_dict.lookup_canonical_char_phonetics_with_conn(ch, single_hint, sys_conn)
+                })
+                .unwrap_or_else(|| {
+                    let fb = sanitize_input(matched_code);
+                    let clean = if !fb.is_empty() && chars.len() == 1 {
+                        fb
+                    } else if chars.len() == 1 {
+                        sanitize_input(hint_input)
+                    } else {
+                        String::new()
+                    };
+                    let first_char = clean
+                        .chars()
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_default();
+                    (clean, first_char)
+                });
+
+            if toneless.is_empty() {
+                self.break_sequence();
+                return Vec::new();
+            }
+
+            let abbr_str = if !abbr.is_empty() {
+                abbr
+            } else {
+                toneless
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            };
+
+            new_tokens.push(CharToken {
+                ch,
+                toneless,
+                abbr: abbr_str,
+                timestamp_ms,
+            });
         }
 
-        let abbr_str = if !abbr.is_empty() {
-            abbr
-        } else {
-            toneless
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_default()
-        };
-
-        // 4. 推入 buffer（若推入後 buffer.len() > 4 則移除最舊的第 1 個字）
-        self.buffer.push(CharToken {
-            ch,
-            toneless,
-            abbr: abbr_str,
-            timestamp_ms,
-        });
+        // 若選中一個多字詞且它接在前序緩衝後面，避免僅重覆觀察多字詞本身內部已經存在的子詞
+        let prev_len = self.buffer.len();
+        self.buffer.extend(new_tokens);
         while self.buffer.len() > MAX_BUFFER_LEN {
             self.buffer.remove(0);
             self.settled_len = self.settled_len.saturating_sub(1);
         }
 
-        // 5. 針對 buffer 內以新單字結尾的 2~4 字後綴子序列進行兩階段自造詞觀察
-        let mut suffix_events = self.settle_pending_spans(user_dict);
+        // 若單次加入多字詞，確保跨詞邊界也會被結算
+        if chars.len() > 1 && prev_len == 0 {
+            self.settled_len = self.buffer.len();
+            return self.last_events.clone();
+        }
+
+        let mut suffix_events = self.settle_pending_spans(user_dict, sys_conn);
         self.last_events.append(&mut suffix_events);
         self.last_events.clone()
     }
 
     /// 結算 `buffer` 中連續 2~4 個單字的組合，呼叫 `user_dict.observe_custom_phrase(...)` 並清空緩衝區
     pub fn flush(&mut self, user_dict: &mut UserDict) -> Vec<PhraseCompositionEvent> {
-        let events = self.settle_pending_spans(user_dict);
+        self.flush_with_conn(user_dict, None)
+    }
+
+    /// 結算 `buffer` 並共享外部系統詞庫連線檢查是否已存在於 `cantonese_dict`
+    pub fn flush_with_conn(
+        &mut self,
+        user_dict: &mut UserDict,
+        sys_conn: Option<&Connection>,
+    ) -> Vec<PhraseCompositionEvent> {
+        let events = self.settle_pending_spans(user_dict, sys_conn);
         self.buffer.clear();
         self.settled_len = 0;
         events
     }
 
-    /// 當使用者按 Backspace、輸入英文反查詞或選中多字詞時呼叫，立即清空緩衝區切斷合成序列
+    /// 當使用者按 Backspace、輸入英文反查詞或選中過長多字詞時呼叫，立即清空緩衝區切斷合成序列
     pub fn break_sequence(&mut self) {
         self.buffer.clear();
         self.settled_len = 0;
         self.last_events.clear();
     }
 
-    /// 內部輔助：將 `buffer` 中尚未結算的連續 2~4 字後綴組合送入 `user_dict.observe_custom_phrase`
-    fn settle_pending_spans(&mut self, user_dict: &mut UserDict) -> Vec<PhraseCompositionEvent> {
+    /// 內部輔助：將 `buffer` 中尚未結算的連續 2~4 字後綴組合送入 `user_dict.observe_custom_phrase_with_conn`
+    fn settle_pending_spans(
+        &mut self,
+        user_dict: &mut UserDict,
+        sys_conn: Option<&Connection>,
+    ) -> Vec<PhraseCompositionEvent> {
         let mut events = Vec::new();
         if self.buffer.len() < 2 {
             self.settled_len = self.buffer.len();
@@ -216,9 +338,12 @@ impl PhraseComposer {
                 let toneless: String = slice.iter().map(|t| t.toneless.as_str()).collect();
                 let abbr: String = slice.iter().map(|t| t.abbr.as_str()).collect();
 
-                if let Some((promoted, freq)) =
-                    user_dict.observe_custom_phrase_with_freq(&toneless, &abbr, &zh_phrase)
-                {
+                if let Some((promoted, freq)) = user_dict.observe_custom_phrase_with_conn(
+                    &toneless,
+                    &abbr,
+                    &zh_phrase,
+                    sys_conn,
+                ) {
                     events.push(PhraseCompositionEvent {
                         zh_phrase,
                         toneless,
@@ -234,4 +359,3 @@ impl PhraseComposer {
         events
     }
 }
-

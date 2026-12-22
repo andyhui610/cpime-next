@@ -1,6 +1,8 @@
 package com.andyhui.cpime
 
+import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -24,12 +26,16 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -111,8 +118,8 @@ private val KeySubLabels = mapOf(
     "j" to "）",
     "k" to "「",
     "l" to "」",
-    "z" to "「",
-    "x" to "」",
+    "z" to ";",
+    "x" to "/",
     "c" to "，",
     "v" to "。",
     "b" to "…",
@@ -125,11 +132,26 @@ private val SymbolsRow2 = listOf("@", "#", "$", "%", "&", "-", "+", "(", ")")
 private val SymbolsRow3 = listOf("*", "\"", "'", ":", ";", "/", "!")
 
 private val CantonesePunctuations = listOf("，", "。", "？", "！", "「", "」", "、", "…")
+private val UrlEmailQuickTokens = listOf("@", ".com", ".hk", ".org", "/", "_", "-", ".")
 
 private val KeyHeight = 52.dp
 private val KeyCornerRadius = 8.dp
 private val RowVerticalSpacing = 6.dp
 private val KeyHorizontalSpacing = 5.dp
+
+private enum class ShiftState {
+    OFF,
+    ONCE,
+    LOCKED,
+}
+
+private val LocalHapticsEnabled = compositionLocalOf { true }
+
+private fun performImeHaptic(view: View, enabled: Boolean, constant: Int) {
+    if (enabled) {
+        view.performHapticFeedback(constant)
+    }
+}
 
 @Composable
 fun KeyboardScreen(
@@ -141,28 +163,42 @@ fun KeyboardScreen(
     isWrittenMode: Boolean,
     isEnSentenceMode: Boolean,
     isEngineReady: Boolean,
+    layoutMode: KeyboardLayoutMode = KeyboardLayoutMode.STANDARD,
+    enterActionLabel: String = "↵",
+    hapticsEnabled: Boolean = true,
+    heightScale: Float = 1.0f,
     onLetterClick: (String) -> Unit,
+    onDirectUpperLetter: (String) -> Unit = {},
     onBackspace: () -> Unit,
     onBackspaceSwipeLeft: () -> Unit,
     onSpace: () -> Unit,
     onMoveCursor: (Int) -> Unit,
     onEnter: () -> Unit,
     onCandidateClick: (Int, CandidateItem) -> Unit,
+    onCandidateLongClick: (Int, CandidateItem) -> Unit = { _, _ -> },
     onPunctuationClick: (String) -> Unit,
     onToggleLanguage: () -> Unit,
     onToggleOutputMode: () -> Unit,
     onToggleEnSentenceMode: () -> Unit,
     onClearBuffer: () -> Unit,
+    onSwitchIme: () -> Unit = {},
+    onShowImePicker: () -> Unit = {},
+    onSwitchToStandardLayout: () -> Unit = {},
 ) {
     val view = LocalView.current
-    var isShifted by remember { mutableStateOf(false) }
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val baseKeyHeight = if (isLandscape) 36f else 52f
+    val keyHeight = (baseKeyHeight * heightScale.coerceIn(0.85f, 1.25f)).dp
+
+    var shiftState by remember { mutableStateOf(ShiftState.OFF) }
+    var lastShiftTapMs by remember { mutableLongStateOf(0L) }
     var isSymbolsMode by remember { mutableStateOf(false) }
     var isCandidateGridExpanded by remember { mutableStateOf(false) }
 
-    val triggerHaptic: () -> Unit = remember(view) {
+    val triggerHaptic: () -> Unit = remember(view, hapticsEnabled) {
         {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            Unit
+            performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
         }
     }
 
@@ -180,142 +216,199 @@ fun KeyboardScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(ImeColors.KeyboardBg)
-            .navigationBarsPadding()
-            .padding(bottom = 6.dp),
-    ) {
-        // 1. 頂部拼音切分與狀態預覽列 (Composing Bar)
-        ComposingBar(
-            inputBuffer = inputBuffer,
-            segmentedPinyin = segmentedPinyin,
-            isCantoneseMode = isCantoneseMode,
-            isWrittenMode = isWrittenMode,
-            isEnSentenceMode = isEnSentenceMode,
-            isEngineReady = isEngineReady,
-            isShowingPredictions = isShowingPredictions,
-            onClearBuffer = {
-                triggerHaptic()
-                onClearBuffer()
-            },
-        )
+    LaunchedEffect(layoutMode) {
+        if (layoutMode == KeyboardLayoutMode.NUMERIC) {
+            isSymbolsMode = false
+            isCandidateGridExpanded = false
+        }
+    }
 
-        // 2. 工具鈕、橫向捲動候選詞列與展開切換按鈕
-        CandidateToolbarRow(
-            candidates = displayedItems,
-            isCantoneseMode = isCantoneseMode,
-            isWrittenMode = isWrittenMode,
-            isEnSentenceMode = isEnSentenceMode,
-            isShowingPredictions = isShowingPredictions,
-            hasActiveInput = inputBuffer.isNotEmpty(),
-            isGridExpanded = isCandidateGridExpanded,
-            onToggleGrid = {
-                triggerHaptic()
-                isCandidateGridExpanded = !isCandidateGridExpanded
-            },
-            onCandidateClick = { idx, item ->
-                triggerHaptic()
-                isCandidateGridExpanded = false
-                onCandidateClick(idx, item)
-            },
-            onToggleOutputMode = {
-                triggerHaptic()
-                onToggleOutputMode()
-            },
-            onToggleEnSentenceMode = {
-                triggerHaptic()
-                onToggleEnSentenceMode()
-            },
-            onToggleLanguage = {
-                triggerHaptic()
-                onToggleLanguage()
-            },
-        )
-
-        if (isCandidateGridExpanded && displayedItems.isNotEmpty()) {
-            // 3A. 4 欄式大候選字網格面板
-            CandidateGridPanel(
-                candidates = displayedItems,
+    CompositionLocalProvider(LocalHapticsEnabled provides hapticsEnabled) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ImeColors.KeyboardBg)
+                .navigationBarsPadding()
+                .padding(bottom = 6.dp),
+        ) {
+            // 1. 頂部拼音切分與狀態預覽列 (Composing Bar)
+            ComposingBar(
+                inputBuffer = inputBuffer,
+                segmentedPinyin = segmentedPinyin,
+                isCantoneseMode = isCantoneseMode,
+                isWrittenMode = isWrittenMode,
+                isEnSentenceMode = isEnSentenceMode,
+                isEngineReady = isEngineReady,
                 isShowingPredictions = isShowingPredictions,
-                hasInputBuffer = inputBuffer.isNotEmpty(),
+                onClearBuffer = {
+                    triggerHaptic()
+                    onClearBuffer()
+                },
+            )
+
+            // 2. 工具鈕、橫向捲動候選詞列與展開切換按鈕
+            CandidateToolbarRow(
+                inputBuffer = inputBuffer,
+                candidates = displayedItems,
+                isCantoneseMode = isCantoneseMode,
+                isWrittenMode = isWrittenMode,
+                isEnSentenceMode = isEnSentenceMode,
+                isShowingPredictions = isShowingPredictions,
+                hasActiveInput = inputBuffer.isNotEmpty(),
+                isGridExpanded = isCandidateGridExpanded,
+                onToggleGrid = {
+                    triggerHaptic()
+                    isCandidateGridExpanded = !isCandidateGridExpanded
+                },
                 onCandidateClick = { idx, item ->
                     triggerHaptic()
                     isCandidateGridExpanded = false
                     onCandidateClick(idx, item)
                 },
-                onCollapse = {
+                onCandidateLongClick = onCandidateLongClick,
+                onToggleOutputMode = {
                     triggerHaptic()
-                    isCandidateGridExpanded = false
+                    onToggleOutputMode()
                 },
-                onBackspace = onBackspace,
-                onBackspaceSwipeLeft = onBackspaceSwipeLeft,
-                onClearBuffer = {
+                onToggleEnSentenceMode = {
                     triggerHaptic()
-                    isCandidateGridExpanded = false
-                    onClearBuffer()
+                    onToggleEnSentenceMode()
                 },
-            )
-        } else {
-            // 3B. 常用廣東話標點快選列
-            PunctuationQuickStrip(
-                punctuations = CantonesePunctuations,
-                onPunctuationClick = { p ->
+                onToggleLanguage = {
                     triggerHaptic()
-                    onPunctuationClick(p)
+                    onToggleLanguage()
                 },
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // 4. 鍵盤主體按鍵區
-            if (isSymbolsMode) {
-                SymbolKeyboardBody(
+            if (isCandidateGridExpanded && displayedItems.isNotEmpty()) {
+                // 3A. 4 欄式大候選字網格面板
+                CandidateGridPanel(
+                    candidates = displayedItems,
+                    keyHeight = keyHeight,
+                    isLandscape = isLandscape,
+                    isShowingPredictions = isShowingPredictions,
                     hasInputBuffer = inputBuffer.isNotEmpty(),
-                    onSymbolClick = { sym ->
-                        onPunctuationClick(sym)
+                    onCandidateClick = { idx, item ->
+                        triggerHaptic()
+                        isCandidateGridExpanded = false
+                        onCandidateClick(idx, item)
+                    },
+                    onCandidateLongClick = onCandidateLongClick,
+                    onCollapse = {
+                        triggerHaptic()
+                        isCandidateGridExpanded = false
                     },
                     onBackspace = onBackspace,
                     onBackspaceSwipeLeft = onBackspaceSwipeLeft,
-                    onSwitchToAlpha = {
-                        isSymbolsMode = false
+                    onClearBuffer = {
+                        triggerHaptic()
+                        isCandidateGridExpanded = false
+                        onClearBuffer()
                     },
+                )
+            } else if (layoutMode == KeyboardLayoutMode.NUMERIC && !isSymbolsMode) {
+                // 3N. 數字與電話輸入專用九宮格面板
+                NumericKeyboardBody(
+                    keyHeight = keyHeight,
+                    enterActionLabel = enterActionLabel,
+                    hasInputBuffer = inputBuffer.isNotEmpty(),
+                    onTokenClick = { token -> onPunctuationClick(token) },
+                    onBackspace = onBackspace,
+                    onBackspaceSwipeLeft = onBackspaceSwipeLeft,
                     onSpace = onSpace,
-                    onMoveCursor = onMoveCursor,
                     onEnter = onEnter,
+                    onSwitchToStandard = onSwitchToStandardLayout,
+                    onSwitchIme = onSwitchIme,
+                    onShowImePicker = onShowImePicker,
                 )
             } else {
-                QwertyKeyboardBody(
-                    isShifted = isShifted,
-                    isCantoneseMode = isCantoneseMode,
-                    isWrittenMode = isWrittenMode,
-                    isEnSentenceActive = isEnSentenceActive,
-                    hasInputBuffer = inputBuffer.isNotEmpty(),
-                    onLetterClick = { ch ->
-                        val output = if ((!isCantoneseMode || isEnSentenceActive) && isShifted) ch.uppercase() else ch
-                        onLetterClick(output)
-                        if ((!isCantoneseMode || isEnSentenceActive) && isShifted) {
-                            isShifted = false
-                        }
+                // 3B. 常用廣東話標點快選列或網址／Email 快捷列
+                val quickStripItems = if (layoutMode == KeyboardLayoutMode.URL_EMAIL && !isCantoneseMode) {
+                    UrlEmailQuickTokens
+                } else {
+                    CantonesePunctuations
+                }
+                PunctuationQuickStrip(
+                    punctuations = quickStripItems,
+                    onPunctuationClick = { p ->
+                        triggerHaptic()
+                        onPunctuationClick(p)
                     },
-                    onSubSymbolClick = { sub ->
-                        onPunctuationClick(sub)
-                    },
-                    onToggleShift = {
-                        isShifted = !isShifted
-                    },
-                    onSwitchToSymbols = {
-                        isSymbolsMode = true
-                    },
-                    onToggleLanguage = onToggleLanguage,
-                    onPunctuationClick = onPunctuationClick,
-                    onBackspace = onBackspace,
-                    onBackspaceSwipeLeft = onBackspaceSwipeLeft,
-                    onSpace = onSpace,
-                    onMoveCursor = onMoveCursor,
-                    onEnter = onEnter,
                 )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // 4. 鍵盤主體按鍵區
+                if (isSymbolsMode) {
+                    SymbolKeyboardBody(
+                        keyHeight = keyHeight,
+                        enterActionLabel = enterActionLabel,
+                        hasInputBuffer = inputBuffer.isNotEmpty(),
+                        onSymbolClick = { sym -> onPunctuationClick(sym) },
+                        onBackspace = onBackspace,
+                        onBackspaceSwipeLeft = onBackspaceSwipeLeft,
+                        onSwitchToAlpha = { isSymbolsMode = false },
+                        onSwitchIme = onSwitchIme,
+                        onShowImePicker = onShowImePicker,
+                        onSpace = onSpace,
+                        onMoveCursor = onMoveCursor,
+                        onEnter = onEnter,
+                    )
+                } else {
+                    QwertyKeyboardBody(
+                        shiftState = shiftState,
+                        keyHeight = keyHeight,
+                        enterActionLabel = enterActionLabel,
+                        isCantoneseMode = isCantoneseMode,
+                        isWrittenMode = isWrittenMode,
+                        isEnSentenceActive = isEnSentenceActive,
+                        hasInputBuffer = inputBuffer.isNotEmpty(),
+                        onLetterClick = { ch ->
+                            if (!isCantoneseMode || isEnSentenceActive) {
+                                val output = if (shiftState != ShiftState.OFF) ch.uppercase() else ch
+                                onLetterClick(output)
+                                if (shiftState == ShiftState.ONCE) {
+                                    shiftState = ShiftState.OFF
+                                }
+                            } else if (shiftState != ShiftState.OFF) {
+                                onDirectUpperLetter(ch.uppercase())
+                                if (shiftState == ShiftState.ONCE) {
+                                    shiftState = ShiftState.OFF
+                                }
+                            } else {
+                                onLetterClick(ch)
+                            }
+                        },
+                        onSubSymbolClick = { sub -> onPunctuationClick(sub) },
+                        onToggleShift = {
+                            val now = System.currentTimeMillis()
+                            shiftState = when (shiftState) {
+                                ShiftState.OFF -> {
+                                    lastShiftTapMs = now
+                                    ShiftState.ONCE
+                                }
+                                ShiftState.ONCE -> {
+                                    if (now - lastShiftTapMs <= 450L) {
+                                        ShiftState.LOCKED
+                                    } else {
+                                        ShiftState.OFF
+                                    }
+                                }
+                                ShiftState.LOCKED -> ShiftState.OFF
+                            }
+                        },
+                        onSwitchToSymbols = { isSymbolsMode = true },
+                        onSwitchIme = onSwitchIme,
+                        onShowImePicker = onShowImePicker,
+                        onToggleLanguage = onToggleLanguage,
+                        onPunctuationClick = onPunctuationClick,
+                        onBackspace = onBackspace,
+                        onBackspaceSwipeLeft = onBackspaceSwipeLeft,
+                        onSpace = onSpace,
+                        onMoveCursor = onMoveCursor,
+                        onEnter = onEnter,
+                    )
+                }
             }
         }
     }
@@ -386,6 +479,7 @@ private fun ComposingBar(
 
 @Composable
 private fun CandidateToolbarRow(
+    inputBuffer: String,
     candidates: List<CandidateItem>,
     isCantoneseMode: Boolean,
     isWrittenMode: Boolean,
@@ -395,10 +489,18 @@ private fun CandidateToolbarRow(
     isGridExpanded: Boolean,
     onToggleGrid: () -> Unit,
     onCandidateClick: (Int, CandidateItem) -> Unit,
+    onCandidateLongClick: (Int, CandidateItem) -> Unit,
     onToggleOutputMode: () -> Unit,
     onToggleEnSentenceMode: () -> Unit,
     onToggleLanguage: () -> Unit,
 ) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(inputBuffer, candidates.firstOrNull()?.word) {
+        if (candidates.isNotEmpty()) {
+            listState.scrollToItem(0)
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -472,6 +574,7 @@ private fun CandidateToolbarRow(
             }
         } else {
             LazyRow(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(end = 6.dp),
@@ -487,6 +590,7 @@ private fun CandidateToolbarRow(
                         isPrimary = isPrimary,
                         isPrediction = isShowingPredictions,
                         onClick = { onCandidateClick(index, item) },
+                        onLongClick = { onCandidateLongClick(index, item) },
                     )
                 }
             }
@@ -516,10 +620,15 @@ private fun CandidateChip(
     isPrimary: Boolean,
     isPrediction: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
+    val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val scope = rememberCoroutineScope()
     val bg = if (isPrimary) ImeColors.CandidateHighlight else ImeColors.CandidateChipBg
     val borderColor = if (isPrimary) ImeColors.CandidateHighlightBorder else ImeColors.KeyBorder
     val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnLongClick by rememberUpdatedState(onLongClick)
     var pressed by remember { mutableStateOf(false) }
 
     val hintText = when {
@@ -547,6 +656,15 @@ private fun CandidateChip(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     pressed = true
+                    var longTriggered = false
+                    val longJob = scope.launch {
+                        delay(450L)
+                        if (pressed) {
+                            longTriggered = true
+                            performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.LONG_PRESS)
+                            latestOnLongClick()
+                        }
+                    }
                     var normalUp = false
                     while (true) {
                         val event = awaitPointerEvent()
@@ -556,8 +674,9 @@ private fun CandidateChip(
                             break
                         }
                     }
+                    longJob.cancel()
                     pressed = false
-                    if (normalUp) {
+                    if (normalUp && !longTriggered) {
                         latestOnClick()
                     }
                 }
@@ -587,19 +706,22 @@ private fun CandidateChip(
 @Composable
 private fun CandidateGridPanel(
     candidates: List<CandidateItem>,
+    keyHeight: Dp,
+    isLandscape: Boolean,
     isShowingPredictions: Boolean,
     hasInputBuffer: Boolean,
     onCandidateClick: (Int, CandidateItem) -> Unit,
+    onCandidateLongClick: (Int, CandidateItem) -> Unit,
     onCollapse: () -> Unit,
     onBackspace: () -> Unit,
     onBackspaceSwipeLeft: () -> Unit,
     onClearBuffer: () -> Unit,
 ) {
-    // 總高度對齊原本標點列 (34dp) + 間距 (6dp) + 4 排鍵盤 (52*4 + 6*3 = 226dp) = 266dp
+    val panelHeight = keyHeight * 4 + RowVerticalSpacing * 3 + (if (isLandscape) 24.dp else 40.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(266.dp)
+            .height(panelHeight)
             .background(ImeColors.KeyboardBg)
             .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -623,6 +745,7 @@ private fun CandidateGridPanel(
                     isPrimary = isPrimary,
                     isPrediction = isShowingPredictions,
                     onClick = { onCandidateClick(index, item) },
+                    onLongClick = { onCandidateLongClick(index, item) },
                 )
             }
         }
@@ -645,7 +768,7 @@ private fun CandidateGridPanel(
             )
 
             SmartBackspaceKey(
-                height = KeyHeight,
+                height = keyHeight,
                 hasInputBuffer = hasInputBuffer,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -673,10 +796,15 @@ private fun CandidateGridCell(
     isPrimary: Boolean,
     isPrediction: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
+    val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val scope = rememberCoroutineScope()
     val bg = if (isPrimary) ImeColors.CandidateHighlight else ImeColors.CandidateChipBg
     val borderColor = if (isPrimary) ImeColors.CandidateHighlightBorder else ImeColors.KeyBorder
     val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnLongClick by rememberUpdatedState(onLongClick)
     var pressed by remember { mutableStateOf(false) }
 
     val wordFontSize = when {
@@ -705,6 +833,15 @@ private fun CandidateGridCell(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     pressed = true
+                    var longTriggered = false
+                    val longJob = scope.launch {
+                        delay(450L)
+                        if (pressed) {
+                            longTriggered = true
+                            performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.LONG_PRESS)
+                            latestOnLongClick()
+                        }
+                    }
                     var normalUp = false
                     while (true) {
                         val event = awaitPointerEvent()
@@ -714,8 +851,9 @@ private fun CandidateGridCell(
                             break
                         }
                     }
+                    longJob.cancel()
                     pressed = false
-                    if (normalUp) {
+                    if (normalUp && !longTriggered) {
                         latestOnClick()
                     }
                 }
@@ -754,6 +892,7 @@ private fun PunctuationQuickStrip(
     onPunctuationClick: (String) -> Unit,
 ) {
     val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -774,7 +913,7 @@ private fun PunctuationQuickStrip(
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
                             pressed = true
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
                             var normalUp = false
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -804,7 +943,9 @@ private fun PunctuationQuickStrip(
 
 @Composable
 private fun QwertyKeyboardBody(
-    isShifted: Boolean,
+    shiftState: ShiftState,
+    keyHeight: Dp,
+    enterActionLabel: String,
     isCantoneseMode: Boolean,
     isWrittenMode: Boolean,
     isEnSentenceActive: Boolean,
@@ -813,6 +954,8 @@ private fun QwertyKeyboardBody(
     onSubSymbolClick: (String) -> Unit,
     onToggleShift: () -> Unit,
     onSwitchToSymbols: () -> Unit,
+    onSwitchIme: () -> Unit,
+    onShowImePicker: () -> Unit,
     onToggleLanguage: () -> Unit,
     onPunctuationClick: (String) -> Unit,
     onBackspace: () -> Unit,
@@ -821,7 +964,7 @@ private fun QwertyKeyboardBody(
     onMoveCursor: (Int) -> Unit,
     onEnter: () -> Unit,
 ) {
-    val useUpperLabels = (!isCantoneseMode || isEnSentenceActive) && isShifted
+    val useUpperLabels = shiftState != ShiftState.OFF
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -839,7 +982,7 @@ private fun QwertyKeyboardBody(
                 ErgonomicKey(
                     label = label,
                     subLabel = sub,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onLetterClick(letter) },
                     onSubClick = { subChar -> onSubSymbolClick(subChar) },
@@ -860,7 +1003,7 @@ private fun QwertyKeyboardBody(
                 ErgonomicKey(
                     label = label,
                     subLabel = sub,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onLetterClick(letter) },
                     onSubClick = { subChar -> onSubSymbolClick(subChar) },
@@ -873,11 +1016,19 @@ private fun QwertyKeyboardBody(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(KeyHorizontalSpacing),
         ) {
-            val shiftLabel = if (useUpperLabels) "⬆" else "⇧"
+            val shiftLabel = when (shiftState) {
+                ShiftState.LOCKED -> "⇪"
+                ShiftState.ONCE -> "⬆"
+                ShiftState.OFF -> "⇧"
+            }
             ErgonomicKey(
                 label = shiftLabel,
-                height = KeyHeight,
-                backgroundColor = if (useUpperLabels) ImeColors.ColloquialBlue else ImeColors.FuncKeyBg,
+                height = keyHeight,
+                backgroundColor = when (shiftState) {
+                    ShiftState.LOCKED -> ImeColors.WrittenGreen
+                    ShiftState.ONCE -> ImeColors.ColloquialBlue
+                    ShiftState.OFF -> ImeColors.FuncKeyBg
+                },
                 showPopup = false,
                 modifier = Modifier.weight(1.35f),
                 onClick = onToggleShift,
@@ -889,7 +1040,7 @@ private fun QwertyKeyboardBody(
                 ErgonomicKey(
                     label = label,
                     subLabel = sub,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onLetterClick(letter) },
                     onSubClick = { subChar -> onSubSymbolClick(subChar) },
@@ -897,7 +1048,7 @@ private fun QwertyKeyboardBody(
             }
 
             SmartBackspaceKey(
-                height = KeyHeight,
+                height = keyHeight,
                 hasInputBuffer = hasInputBuffer,
                 modifier = Modifier.weight(1.35f),
                 onBackspace = onBackspace,
@@ -905,7 +1056,7 @@ private fun QwertyKeyboardBody(
             )
         }
 
-        // 第 4 排底部功能列：123 | 粵/英 | ， | 空白鍵(含游標觸控板) | 。 | Enter
+        // 第 4 排底部功能列：123 | 🌐 | 粵/英 | ， | 空白鍵(含游標觸控板) | 。 | Enter
         val spaceLabel = when {
             !isCantoneseMode -> "CPIME English"
             isEnSentenceActive -> "空格 (連按兩下上屏)"
@@ -916,7 +1067,7 @@ private fun QwertyKeyboardBody(
         val enterLabel = when {
             isEnSentenceActive && hasInputBuffer -> "上屏"
             isCantoneseMode && hasInputBuffer -> "原文"
-            else -> "↵"
+            else -> enterActionLabel
         }
 
         Row(
@@ -925,52 +1076,62 @@ private fun QwertyKeyboardBody(
         ) {
             ErgonomicKey(
                 label = "123",
-                fontSize = 14.sp,
-                height = KeyHeight,
+                fontSize = 13.sp,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
                 showPopup = false,
-                modifier = Modifier.weight(1.3f),
+                modifier = Modifier.weight(1.1f),
                 onClick = onSwitchToSymbols,
             )
             ErgonomicKey(
-                label = if (isCantoneseMode) "粵" else "英",
+                label = "🌐",
                 fontSize = 15.sp,
-                height = KeyHeight,
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                showPopup = false,
+                modifier = Modifier.weight(0.95f),
+                onClick = onSwitchIme,
+                onLongClick = onShowImePicker,
+            )
+            ErgonomicKey(
+                label = if (isCantoneseMode) "粵" else "英",
+                fontSize = 14.sp,
+                height = keyHeight,
                 backgroundColor = if (isCantoneseMode) ImeColors.ColloquialBlue else ImeColors.FuncKeyBg,
                 showPopup = false,
-                modifier = Modifier.weight(1.1f),
+                modifier = Modifier.weight(1.0f),
                 onClick = onToggleLanguage,
             )
             ErgonomicKey(
                 label = if (isCantoneseMode) "，" else ",",
                 fontSize = 18.sp,
-                height = KeyHeight,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
-                modifier = Modifier.weight(0.95f),
+                modifier = Modifier.weight(0.85f),
                 onClick = { onPunctuationClick(if (isCantoneseMode) "，" else ",") },
             )
             SpacebarTrackpadKey(
                 label = spaceLabel,
-                height = KeyHeight,
-                modifier = Modifier.weight(3.8f),
+                height = keyHeight,
+                modifier = Modifier.weight(3.5f),
                 onSpace = onSpace,
                 onMoveCursor = onMoveCursor,
             )
             ErgonomicKey(
                 label = if (isCantoneseMode) "。" else ".",
                 fontSize = 18.sp,
-                height = KeyHeight,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
-                modifier = Modifier.weight(0.95f),
+                modifier = Modifier.weight(0.85f),
                 onClick = { onPunctuationClick(if (isCantoneseMode) "。" else ".") },
             )
             ErgonomicKey(
                 label = enterLabel,
-                fontSize = if (enterLabel == "原文" || enterLabel == "上屏") 13.sp else 18.sp,
-                height = KeyHeight,
+                fontSize = if (enterLabel.length >= 2) 13.sp else 18.sp,
+                height = keyHeight,
                 backgroundColor = if (isEnSentenceActive) ImeColors.TransPurple else ImeColors.ColloquialBlue,
                 showPopup = false,
-                modifier = Modifier.weight(1.5f),
+                modifier = Modifier.weight(1.45f),
                 onClick = onEnter,
             )
         }
@@ -979,11 +1140,15 @@ private fun QwertyKeyboardBody(
 
 @Composable
 private fun SymbolKeyboardBody(
+    keyHeight: Dp,
+    enterActionLabel: String,
     hasInputBuffer: Boolean,
     onSymbolClick: (String) -> Unit,
     onBackspace: () -> Unit,
     onBackspaceSwipeLeft: () -> Unit,
     onSwitchToAlpha: () -> Unit,
+    onSwitchIme: () -> Unit,
+    onShowImePicker: () -> Unit,
     onSpace: () -> Unit,
     onMoveCursor: (Int) -> Unit,
     onEnter: () -> Unit,
@@ -1001,7 +1166,7 @@ private fun SymbolKeyboardBody(
             SymbolsRow1.forEach { sym ->
                 ErgonomicKey(
                     label = sym,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onSymbolClick(sym) },
                 )
@@ -1016,7 +1181,7 @@ private fun SymbolKeyboardBody(
             SymbolsRow2.forEach { sym ->
                 ErgonomicKey(
                     label = sym,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onSymbolClick(sym) },
                 )
@@ -1028,7 +1193,7 @@ private fun SymbolKeyboardBody(
         ) {
             ErgonomicKey(
                 label = "：",
-                height = KeyHeight,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
                 modifier = Modifier.weight(1.3f),
                 onClick = { onSymbolClick("：") },
@@ -1036,13 +1201,13 @@ private fun SymbolKeyboardBody(
             SymbolsRow3.forEach { sym ->
                 ErgonomicKey(
                     label = sym,
-                    height = KeyHeight,
+                    height = keyHeight,
                     modifier = Modifier.weight(1f),
                     onClick = { onSymbolClick(sym) },
                 )
             }
             SmartBackspaceKey(
-                height = KeyHeight,
+                height = keyHeight,
                 hasInputBuffer = hasInputBuffer,
                 modifier = Modifier.weight(1.3f),
                 onBackspace = onBackspace,
@@ -1056,40 +1221,184 @@ private fun SymbolKeyboardBody(
             ErgonomicKey(
                 label = "ABC",
                 fontSize = 14.sp,
-                height = KeyHeight,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
                 showPopup = false,
-                modifier = Modifier.weight(1.6f),
+                modifier = Modifier.weight(1.4f),
                 onClick = onSwitchToAlpha,
             )
             ErgonomicKey(
-                label = "（",
-                height = KeyHeight,
+                label = "🌐",
+                fontSize = 15.sp,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
-                modifier = Modifier.weight(1f),
+                showPopup = false,
+                modifier = Modifier.weight(0.95f),
+                onClick = onSwitchIme,
+                onLongClick = onShowImePicker,
+            )
+            ErgonomicKey(
+                label = "（",
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                modifier = Modifier.weight(0.95f),
                 onClick = { onSymbolClick("（") },
             )
             SpacebarTrackpadKey(
                 label = "空白（滑動移動游標）",
-                height = KeyHeight,
-                modifier = Modifier.weight(4f),
+                height = keyHeight,
+                modifier = Modifier.weight(3.6f),
                 onSpace = onSpace,
                 onMoveCursor = onMoveCursor,
             )
             ErgonomicKey(
                 label = "）",
-                height = KeyHeight,
+                height = keyHeight,
                 backgroundColor = ImeColors.FuncKeyBg,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.95f),
                 onClick = { onSymbolClick("）") },
             )
             ErgonomicKey(
-                label = "↵",
-                fontSize = 18.sp,
-                height = KeyHeight,
+                label = enterActionLabel,
+                fontSize = if (enterActionLabel.length >= 2) 13.sp else 18.sp,
+                height = keyHeight,
                 backgroundColor = ImeColors.ColloquialBlue,
                 showPopup = false,
-                modifier = Modifier.weight(1.6f),
+                modifier = Modifier.weight(1.45f),
+                onClick = onEnter,
+            )
+        }
+    }
+}
+
+/**
+ * 數字與電話輸入專用九宮格面板
+ */
+@Composable
+private fun NumericKeyboardBody(
+    keyHeight: Dp,
+    enterActionLabel: String,
+    hasInputBuffer: Boolean,
+    onTokenClick: (String) -> Unit,
+    onBackspace: () -> Unit,
+    onBackspaceSwipeLeft: () -> Unit,
+    onSpace: () -> Unit,
+    onEnter: () -> Unit,
+    onSwitchToStandard: () -> Unit,
+    onSwitchIme: () -> Unit,
+    onShowImePicker: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(RowVerticalSpacing),
+    ) {
+        val digitRows = listOf(
+            listOf("1", "2", "3", "-"),
+            listOf("4", "5", "6", "+"),
+            listOf("7", "8", "9", "."),
+        )
+        digitRows.forEachIndexed { rowIdx, row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(KeyHorizontalSpacing),
+            ) {
+                row.forEachIndexed { colIdx, token ->
+                    val isSideSymbol = colIdx == 3
+                    ErgonomicKey(
+                        label = token,
+                        fontSize = if (isSideSymbol) 20.sp else 21.sp,
+                        height = keyHeight,
+                        backgroundColor = if (isSideSymbol) ImeColors.FuncKeyBg else ImeColors.KeyBg,
+                        modifier = Modifier.weight(if (isSideSymbol) 0.9f else 1.2f),
+                        onClick = { onTokenClick(token) },
+                    )
+                }
+                if (rowIdx == 0) {
+                    SmartBackspaceKey(
+                        height = keyHeight,
+                        hasInputBuffer = hasInputBuffer,
+                        modifier = Modifier.weight(1.1f),
+                        onBackspace = onBackspace,
+                        onSwipeLeftClear = onBackspaceSwipeLeft,
+                    )
+                } else if (rowIdx == 1) {
+                    ErgonomicKey(
+                        label = "空格",
+                        fontSize = 13.sp,
+                        height = keyHeight,
+                        backgroundColor = ImeColors.FuncKeyBg,
+                        showPopup = false,
+                        modifier = Modifier.weight(1.1f),
+                        onClick = onSpace,
+                    )
+                } else {
+                    ErgonomicKey(
+                        label = ",",
+                        fontSize = 20.sp,
+                        height = keyHeight,
+                        backgroundColor = ImeColors.FuncKeyBg,
+                        modifier = Modifier.weight(1.1f),
+                        onClick = { onTokenClick(",") },
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(KeyHorizontalSpacing),
+        ) {
+            ErgonomicKey(
+                label = "ABC",
+                fontSize = 13.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                showPopup = false,
+                modifier = Modifier.weight(0.95f),
+                onClick = onSwitchToStandard,
+            )
+            ErgonomicKey(
+                label = "*",
+                fontSize = 20.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                modifier = Modifier.weight(0.95f),
+                onClick = { onTokenClick("*") },
+            )
+            ErgonomicKey(
+                label = "0",
+                fontSize = 21.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.KeyBg,
+                modifier = Modifier.weight(1.35f),
+                onClick = { onTokenClick("0") },
+            )
+            ErgonomicKey(
+                label = "#",
+                fontSize = 19.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                modifier = Modifier.weight(0.95f),
+                onClick = { onTokenClick("#") },
+            )
+            ErgonomicKey(
+                label = "🌐",
+                fontSize = 15.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.FuncKeyBg,
+                showPopup = false,
+                modifier = Modifier.weight(0.85f),
+                onClick = onSwitchIme,
+                onLongClick = onShowImePicker,
+            )
+            ErgonomicKey(
+                label = enterActionLabel,
+                fontSize = if (enterActionLabel.length >= 2) 13.sp else 18.sp,
+                height = keyHeight,
+                backgroundColor = ImeColors.ColloquialBlue,
+                showPopup = false,
+                modifier = Modifier.weight(1.25f),
                 onClick = onEnter,
             )
         }
@@ -1113,8 +1422,10 @@ private fun ErgonomicKey(
     showPopup: Boolean = true,
     onClick: () -> Unit,
     onSubClick: ((String) -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
@@ -1125,8 +1436,10 @@ private fun ErgonomicKey(
     val latestSubLabel by rememberUpdatedState(subLabel)
     val latestOnClick by rememberUpdatedState(onClick)
     val latestOnSubClick by rememberUpdatedState(onSubClick)
+    val latestOnLongClick by rememberUpdatedState(onLongClick)
 
     val popupOffsetY = remember(density) { with(density) { 64.dp.roundToPx() } }
+    val flickThresholdPx = remember(density) { with(density) { 24.dp.toPx() } }
 
     Box(
         modifier = modifier
@@ -1145,15 +1458,16 @@ private fun ErgonomicKey(
                     pressed = true
                     isFlickMode = false
                     isLongPressed = false
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
 
                     val activeSub = latestSubLabel
-                    val longPressJob = if (activeSub != null && latestOnSubClick != null) {
+                    val longClickCb = latestOnLongClick
+                    val longPressJob = if (longClickCb != null || (activeSub != null && latestOnSubClick != null)) {
                         scope.launch {
                             delay(280L)
                             if (pressed && !isFlickMode) {
                                 isLongPressed = true
-                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.LONG_PRESS)
                             }
                         }
                     } else {
@@ -1174,19 +1488,21 @@ private fun ErgonomicKey(
 
                         if (activeSub != null && latestOnSubClick != null) {
                             val totalDy = change.position.y - down.position.y
-                            val nowFlick = totalDy < -25f
+                            val nowFlick = totalDy < -flickThresholdPx
                             if (nowFlick != isFlickMode) {
                                 isFlickMode = nowFlick
                                 if (nowFlick) {
                                     longPressJob?.cancel()
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.CLOCK_TICK)
                                 }
                             }
                         }
                     }
 
                     longPressJob?.cancel()
-                    val shouldEmitSub = (isFlickMode || isLongPressed) &&
+                    val shouldEmitLongAction = isLongPressed && longClickCb != null && !isFlickMode
+                    val shouldEmitSub = !shouldEmitLongAction &&
+                        (isFlickMode || isLongPressed) &&
                         activeSub != null &&
                         latestOnSubClick != null
 
@@ -1195,7 +1511,9 @@ private fun ErgonomicKey(
                     isLongPressed = false
 
                     if (normalUp) {
-                        if (shouldEmitSub && activeSub != null) {
+                        if (shouldEmitLongAction) {
+                            longClickCb?.invoke()
+                        } else if (shouldEmitSub && activeSub != null) {
                             latestOnSubClick?.invoke(activeSub)
                         } else {
                             latestOnClick()
@@ -1281,11 +1599,15 @@ private fun SpacebarTrackpadKey(
     onMoveCursor: (Int) -> Unit,
 ) {
     val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val density = LocalDensity.current
     var pressed by remember { mutableStateOf(false) }
     var isTrackpadMode by remember { mutableStateOf(false) }
 
     val latestOnSpace by rememberUpdatedState(onSpace)
     val latestOnMoveCursor by rememberUpdatedState(onMoveCursor)
+    val stepThresholdPx = remember(density) { with(density) { 18.dp.toPx() } }
+    val enterTrackpadThresholdPx = remember(density) { with(density) { 10.dp.toPx() } }
 
     Box(
         modifier = modifier
@@ -1308,12 +1630,10 @@ private fun SpacebarTrackpadKey(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     pressed = true
                     isTrackpadMode = false
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
 
                     var stepAccumulator = 0f
                     var normalUp = false
-                    val stepThresholdPx = 45f
-                    val enterTrackpadThresholdPx = 22f
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -1338,12 +1658,12 @@ private fun SpacebarTrackpadKey(
 
                         if (isTrackpadMode) {
                             while (stepAccumulator <= -stepThresholdPx) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.CLOCK_TICK)
                                 latestOnMoveCursor(-1)
                                 stepAccumulator += stepThresholdPx
                             }
                             while (stepAccumulator >= stepThresholdPx) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.CLOCK_TICK)
                                 latestOnMoveCursor(1)
                                 stepAccumulator -= stepThresholdPx
                             }
@@ -1388,6 +1708,7 @@ private fun SmartBackspaceKey(
     onSwipeLeftClear: () -> Unit,
 ) {
     val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
@@ -1416,7 +1737,7 @@ private fun SmartBackspaceKey(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     pressed = true
                     swipedLeft = false
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
                     latestBackspace()
 
                     val repeatJob = scope.launch {
@@ -1424,12 +1745,12 @@ private fun SmartBackspaceKey(
                         var elapsedMs = 350L
                         while (true) {
                             if (elapsedMs >= 1500L && !latestHasInputBuffer) {
-                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
                                 latestSwipeLeftClear()
                                 delay(120L)
                                 elapsedMs += 120L
                             } else {
-                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.KEYBOARD_TAP)
                                 latestBackspace()
                                 delay(45L)
                                 elapsedMs += 45L
@@ -1451,7 +1772,7 @@ private fun SmartBackspaceKey(
                         if (!swipedLeft && dx < -swipeThresholdPx) {
                             swipedLeft = true
                             repeatJob.cancel()
-                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            performImeHaptic(view, hapticsEnabled, HapticFeedbackConstants.LONG_PRESS)
                             latestSwipeLeftClear()
                             change.consume()
                         }

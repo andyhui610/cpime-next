@@ -74,7 +74,7 @@ fn test_standard_long_sentence_decoding() {
 /// 測試 2：口語與書面語長句切換
 /// 輸入 `"keoideihaidoukinggai"`：
 /// - 在 `OutputMode::Colloquial` 下第 1 名組出 `"佢哋喺度傾偈"`
-/// - 切換至 `OutputMode::Written` 後第 1 名自動組出 `"他們在度聊天"`
+/// - 切換至 `OutputMode::Written` 後第 1 名自動組出 `"他們正在聊天"`
 #[test]
 fn test_colloquial_vs_written_long_sentence_switching() {
     let mut engine = setup_test_engine();
@@ -101,8 +101,8 @@ fn test_colloquial_vs_written_long_sentence_switching() {
     let written_cands = engine.get_candidates(input);
     assert!(!written_cands.is_empty());
     assert_eq!(
-        written_cands[0].word, "他們在度聊天",
-        "書面語模式下第 1 名應為「他們在度聊天」，實際：{:?}",
+        written_cands[0].word, "他們正在聊天",
+        "書面語模式下第 1 名應為「他們正在聊天」，實際：{:?}",
         written_cands
     );
     assert_eq!(written_cands[0].source, CandidateSource::SentenceDecoded);
@@ -352,4 +352,55 @@ fn test_hybrid_partial_commit_gamjathg() {
     assert!(!next_cands.is_empty());
     assert_eq!(next_cands[0].word, "香港");
     assert_eq!(next_cands[0].consumed_chars, 2);
+}
+
+/// 測試 9：Top-K Beam Viterbi 保留次佳路徑並在後續位置命中 Bigram（且不發生 dp[1] 污染）
+#[test]
+fn test_beam_viterbi_preserves_non_top1_path_for_downstream_bigram() {
+    let mut engine = setup_test_engine();
+
+    // 讓 "sik" 下「識」因個人詞頻 (+3900) 壓過「食」成為單音節第 1 名，
+    // 再建立 Bigram ("食", "man") -> "問" (+6000)
+    engine.record_selection("sik", "識", None);
+    engine.clear_context();
+    engine.record_selection("man", "問", Some("食"));
+    engine.clear_context();
+
+    let cands = engine.get_candidates("ngosikman");
+    assert!(!cands.is_empty());
+    assert_eq!(
+        cands[0].word, "我食問",
+        "Top-K Beam Viterbi 應保留次佳的「食」並在下一詞透過 Bigram 勝出為「我食問」，實際：{:?}",
+        cands
+    );
+}
+
+/// 測試 10：P1 核心優化回歸測試（m 獨立音節、聲調篩選、弱英文前綴不劫持粵語詞、z 開頭前綴與整句分段學習）
+#[test]
+fn test_p1_core_m_syllable_tone_filter_and_segment_learning() {
+    let mut engine = setup_test_engine();
+
+    // 1. m 獨立音節："mgoi" -> 唔該、"ngomheoi" -> 我唔去
+    assert_eq!(engine.get_candidates("mgoi")[0].word, "唔該");
+    assert_eq!(engine.get_candidates("ngomheoi")[0].word, "我唔去");
+
+    // 2. 選用聲調篩選："maan5" 優先置頂第 5 聲「晚」
+    let toned = engine.get_candidates("maan5");
+    assert!(!toned.is_empty());
+    assert_eq!(
+        toned[0].word, "晚",
+        "輸入 'maan5' 應精準篩選第 5 聲「晚」，實際：{:?}",
+        toned
+    );
+
+    // 3. 整句上屏應學習各分段詞彙並將 last_committed_word 設為尾詞「香港」
+    let sent = engine.get_candidates("ngogamjatheoihoenggong");
+    assert_eq!(sent[0].word, "我今日去香港");
+    let committed = engine.commit_candidate("ngogamjatheoihoenggong", 0);
+    assert_eq!(committed.as_deref(), Some("我今日去香港"));
+    assert_eq!(
+        engine.last_committed_word.as_deref(),
+        Some("香港"),
+        "整句上屏後 last_committed_word 應設為尾詞「香港」"
+    );
 }
