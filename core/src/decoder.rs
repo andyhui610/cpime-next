@@ -342,8 +342,7 @@ impl SentenceDecoder {
         // 1. 收集批次 SQL 查詢鍵
         let mut full_keys: Vec<String> = Vec::new();
         let mut seen_full_keys: HashSet<String> = HashSet::new();
-        let mut abbr_keys: Vec<String> = Vec::new();
-        let mut seen_abbr_keys: HashSet<String> = HashSet::new();
+        let mut abbr_specs: HashMap<String, (i32, i32)> = HashMap::new();
         let mut single_abbr_chars: Vec<String> = Vec::new();
         let mut seen_single_abbr: HashSet<String> = HashSet::new();
         let mut all_user_keys: Vec<String> = Vec::new();
@@ -359,6 +358,15 @@ impl SentenceDecoder {
                 all_user_keys.push(key.to_string());
             }
         };
+        let mut record_abbr_spec = |key: &str, min_weight: i32, limit: i32| {
+            abbr_specs
+                .entry(key.to_string())
+                .and_modify(|(mw, lim)| {
+                    *mw = (*mw).min(min_weight);
+                    *lim = (*lim).max(limit);
+                })
+                .or_insert((min_weight, limit));
+        };
 
         for desc in &descs {
             match desc.mode {
@@ -371,9 +379,12 @@ impl SentenceDecoder {
                     }
                 }
                 SpanMode::AllAbbrMulti => {
-                    if seen_abbr_keys.insert(desc.abbr_key.clone()) {
-                        abbr_keys.push(desc.abbr_key.clone());
-                    }
+                    let min_weight = if desc.span_len >= 3 {
+                        ABBR_LONG_SPAN_MIN_WEIGHT
+                    } else {
+                        0
+                    };
+                    record_abbr_spec(&desc.abbr_key, min_weight, 12);
                     push_user_key(&desc.abbr_key);
                     if desc.span_len == 2 && desc.abbr_key == "ng" {
                         for extra in ["ng", "ngo"] {
@@ -383,9 +394,12 @@ impl SentenceDecoder {
                     }
                 }
                 SpanMode::Hybrid => {
-                    if seen_abbr_keys.insert(desc.abbr_key.clone()) {
-                        abbr_keys.push(desc.abbr_key.clone());
-                    }
+                    let min_weight = if desc.span_len >= 3 {
+                        ABBR_LONG_SPAN_MIN_WEIGHT
+                    } else {
+                        0
+                    };
+                    record_abbr_spec(&desc.abbr_key, min_weight, 50);
                     push_user_key(&desc.abbr_key);
                 }
                 SpanMode::SingleAbbr => {
@@ -399,7 +413,7 @@ impl SentenceDecoder {
 
         // 2. 批次從系統詞庫 cantonese_dict 撈取四類候選詞條
         let sys_full_map = Self::batch_query_cantonese_dict(conn, &full_keys);
-        let sys_abbr_pool = Self::query_abbr_pools(conn, &abbr_keys);
+        let sys_abbr_pool = Self::query_abbr_pools(conn, &abbr_specs);
         let single_abbr_map = Self::query_single_abbr_chars(conn, &single_abbr_chars, fuzzy_config);
 
         // 3. 批次從 user_dict 撈取相關個人詞頻與上下文連帶
@@ -486,6 +500,8 @@ impl SentenceDecoder {
                                         adjusted.db_weight += fq.penalty;
                                         if fq.is_fuzzy {
                                             adjusted.source = CandidateSource::Fuzzy;
+                                            // 模糊音雙音節 fallback 給予額外懲罰，避免罕見模糊詞（如 om=屙唔）壓過精準單字組合（如 ngo+m=我唔）
+                                            adjusted.db_weight -= 2_000;
                                         }
                                         words.push(adjusted);
                                     }
@@ -740,7 +756,11 @@ impl SentenceDecoder {
                         let eff_span = effective_span(lw);
                         let span_bonus = (eff_span * eff_span * 3_500) - 2_000;
                         let kind_bonus = if is_ng_single_char_span && eff_span == 1 {
-                            15_000
+                            16_200
+                        } else if desc.mode == SpanMode::Hybrid {
+                            (desc.full_count * 1_200)
+                                + (desc.abbr_count * 300)
+                                - (desc.abbr_count * 3_500)
                         } else {
                             (desc.full_count * 1_200) + (desc.abbr_count * 300)
                         };
@@ -1172,29 +1192,29 @@ impl SentenceDecoder {
         map
     }
 
-    /// 以 `idx_yue_abbr` 高速撈取每個 `abbr_key` 的前 50 筆候選詞條並預先切分無聲調音節陣列
+    /// 以 `idx_yue_abbr (abbr, weight DESC)` 高速撈取每個 `abbr_key` 的高頻候選詞條並預先切分無聲調音節陣列
     fn query_abbr_pools(
         conn: &Connection,
-        abbr_keys: &[String],
+        abbr_specs: &HashMap<String, (i32, i32)>,
     ) -> HashMap<String, Vec<AbbrPoolEntry>> {
         let mut map: HashMap<String, Vec<AbbrPoolEntry>> = HashMap::new();
-        if abbr_keys.is_empty() {
+        if abbr_specs.is_empty() {
             return map;
         }
 
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT zh_word, jyutping_toned, weight
              FROM cantonese_dict
-             WHERE abbr = ?1
+             WHERE abbr = ?1 AND weight >= ?2
              ORDER BY weight DESC
-             LIMIT 50",
+             LIMIT ?3",
         ) else {
             return map;
         };
 
-        for abbr in abbr_keys {
+        for (abbr, &(min_weight, limit)) in abbr_specs {
             let mut entries = Vec::new();
-            if let Ok(rows) = stmt.query_map(params![abbr], |row| {
+            if let Ok(rows) = stmt.query_map(params![abbr, min_weight, limit], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
