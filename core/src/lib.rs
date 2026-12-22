@@ -3,6 +3,7 @@
 pub mod decoder;
 pub mod en_sentence;
 pub mod engine;
+#[cfg(feature = "jni")]
 pub mod jni_bridge;
 pub mod phonetics;
 pub mod phrase_composer;
@@ -12,9 +13,10 @@ pub use decoder::{DecodedSentence, LatticeWord, SentenceDecoder};
 pub use en_sentence::{is_en_sentence_trigger, translate_en_sentence, EnSentenceTranslator};
 pub use engine::{Candidate, CandidateSource, CpimeEngine, Engine, InputMode, OutputMode};
 pub use phonetics::{
-    expand_phonetic_queries, format_segmented_pinyin, normalize_to_jyutping, sanitize_input,
-    segment_hybrid_syllables, segment_syllables_with_spans, PhoneticQuery, SyllableKind,
-    SyllableSpan,
+    build_syllable_dag, expand_phonetic_queries, expand_phonetic_queries_with_config,
+    format_segmented_pinyin, normalize_to_jyutping, parse_toned_query, sanitize_input,
+    segment_hybrid_syllables, segment_syllables_with_spans, FuzzyConfig, PhoneticQuery,
+    SyllableDag, SyllableKind, SyllableSpan,
 };
 pub use phrase_composer::{
     is_cantonese_stopword, CharToken, PhraseComposer, PhraseCompositionEvent, CANTONESE_STOPWORDS,
