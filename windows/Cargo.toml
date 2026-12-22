@@ -1,6 +1,6 @@
 [package]
 name = "cpime-win"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 description = "CPIME-Next Windows Desktop Standalone Overlay IME Frontend"
 build = "build.rs"

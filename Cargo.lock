@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "cpime-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "jni",
  "rusqlite",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "cpime-win"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "cpime-core",
  "embed-resource",

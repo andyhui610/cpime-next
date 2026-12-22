@@ -274,6 +274,7 @@ cargo run --release -p cpime-win
   - 粵語詞彙資料：[rime/rime-cantonese](https://github.com/rime/rime-cantonese)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）
   - 英漢詞彙資料：[skywind3000/ECDICT](https://github.com/skywind3000/ECDICT)（MIT License）
 - **社群與安全文件 / Community & Security**：
+  - 版本紀錄：[CHANGELOG.md](CHANGELOG.md)
   - 貢獻指南：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 安全政策與漏洞回報：[SECURITY.md](SECURITY.md)
   - 行為準則：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
