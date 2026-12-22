@@ -9,6 +9,7 @@
 
 [![CI](https://github.com/andyhui610/cpime-next/actions/workflows/ci.yml/badge.svg)](https://github.com/andyhui610/cpime-next/actions/workflows/ci.yml)
 [![Release](https://github.com/andyhui610/cpime-next/actions/workflows/release.yml/badge.svg)](https://github.com/andyhui610/cpime-next/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)
 ![Platform: Android 8.0+](https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026%2B)-3DDC84)
 
@@ -37,9 +38,9 @@ Built in tribute to the classic CPIME, **CPIME-Next** is powered by a high-perfo
 
 > **提示**：可在記事本（Notepad）、Chrome / Edge 瀏覽器、VS Code 等任意 Windows 視窗中直接使用；候選視窗採用無焦點（`WS_EX_NOACTIVATE`）懸浮設計，不搶奪原程式游標焦點。
 
-### 方法 B：Android 手機版 (`CPIME-Next-Android-debug.apk`)
+### 方法 B：Android 手機版 (`CPIME-Next-Android-universal.apk`)
 
-1. 前往 [GitHub Releases](https://github.com/andyhui610/cpime-next/releases) 下載 **`CPIME-Next-Android-debug.apk`** 至 Android 手機並安裝（支援 **Android 8.0 / API 26** 以上，已內建完整詞庫）。
+1. 前往 [GitHub Releases](https://github.com/andyhui610/cpime-next/releases) 下載 **`CPIME-Next-Android-universal.apk`** 至 Android 手機並安裝（支援 **Android 8.0 / API 26** 以上，已內建完整詞庫）。
 2. 開啟桌面上的 **「CPIME-Next 廣東話輸入法」** App，依畫面引導完成兩步設定：
    - 點擊 **「1. 前往系統設定啟用 CPIME-Next 鍵盤」**，在系統「管理螢幕鍵盤」中開啟 **CPIME-Next 廣東話輸入法**。
    - 返回 App 點擊 **「2. 切換目前輸入法為 CPIME-Next」**，於輸入法選擇器中選取 **CPIME-Next**。
@@ -54,17 +55,22 @@ Built in tribute to the classic CPIME, **CPIME-Next** is powered by a high-perfo
 | 按鍵 / Shortcut | 功能說明 / Action |
 | :--- | :--- |
 | `Left Shift`（單按放開）或 `Ctrl + Space` | 切換 **廣東話模式（粵）** / **英文直通模式（英）** |
-| `Ctrl + Shift + S` 或 `F4` | 秒速切換 **口語模式（粵）** / **書面語模式（書）** |
-| `Ctrl + Shift + E` | 切換 **英譯粵整句模式（譯）** |
+| `Ctrl + Alt + S` 或 `F4` | 秒速切換 **口語模式（粵）** / **書面語模式（書）** |
+| `Ctrl + Alt + E` | 切換 **英譯粵整句模式（譯）** |
+| `Ctrl + .` | 切換 **全形／半形標點模式** |
 | `;` 或 `/`（於緩衝區為空時輸入） | **免切換前綴**：在一般粵語模式下直接輸入英文整句轉廣東話（如 `;I go to school by bus`） |
 | `a - z` | 輸入粵拼、簡拼或英文反查字串 |
-| `Space`（空白鍵） | 一般粵拼模式下選取當頁第 1 個候選詞上屏；在「英譯粵整句模式」下單按插入空格，**連按兩下空白鍵（Double Space）** 將首選廣東話整句上屏 |
-| `1 - 9` | 選取當頁對應序號（1–9）候選詞上屏（長句時選第 2 順位起的前綴詞可觸發「剝洋蔥式」分步選字） |
+| `Space`（空白鍵） | 一般粵拼模式下選取當前高亮候選詞上屏；在「英譯粵整句模式」下單按插入空格，**連按兩下空白鍵（Double Space）** 將首選廣東話整句上屏 |
+| `←` / `→` | 在目前候選頁內左右切換高亮候選詞 |
+| `1 - 9` / `Numpad 1 - 9` | 選取當頁對應序號（1–9）候選詞上屏（長句時選第 2 順位起的前綴詞可觸發「剝洋蔥式」分步選字） |
+| `Ctrl + 1 - 9` | **遺忘指定個人學習詞彙**（從 `user_dict.db` 移除對應學習記錄） |
 | `Enter` | 一般粵拼模式下將目前輸入的原始英文字母直接上屏；「英譯粵整句模式」下將第 1 順位廣東話整句上屏 |
 | `-` / `=` 或 `PageUp` / `PageDown` 或 `↑` / `↓` | 候選詞清單上一頁 / 下一頁翻頁 |
 | `Backspace` | 刪除最後一個輸入字元（刪空則隱藏浮動候選視窗） |
 | `Esc` | 取消目前輸入並清空緩衝區 |
 | `Ctrl + Alt + Q` | 安全結束 CPIME-Next 背景常駐程序 |
+
+> **進階自訂 (`config.toml`)**：可在執行檔同目錄放置 `config.toml`，自訂 `toggle_output_hotkey`、`toggle_en_sentence_hotkey`、`full_width_punctuation` 與 6 項懶音模糊音開關（`n_l`、`ng_zero`、`gw_g`、`kw_k`、`n_ng`、`t_k`）。
 
 ### Android 軟鍵盤操作說明
 
@@ -73,8 +79,11 @@ Built in tribute to the classic CPIME, **CPIME-Next** is powered by a high-perfo
   - **`[粵]` / `[書]`**：一鍵切換「口語模式」與「書面語模式」。
   - **`[譯]`**：點亮紫色後進入「英文整句直出廣東話模式」（空白鍵可於句中輸入空格，**連按兩下空白鍵**或點擊 **`上屏`** 鍵即可將首選廣東話整句上屏）。
   - **`[粵/英]` / `[英]`**：切換廣東話與純英文輸入模式。
-- **候選詞橫向捲動列（Candidate Row）**：橫向滑動瀏覽候選詞；點擊第 1 順位高亮詞可整句上屏，點擊後方前綴詞可執行「剝洋蔥式分步選字（Partial Commit）」；未輸入拼音時自動顯示上下文 Bigram 聯想詞。
-- **標點與退格體驗**：內建常用廣東話標點快選列（`，。？！「」、…`）、`123` 數字符號鍵盤切換、按鍵震動回饋（Haptic Feedback），以及長按退格鍵（`⌫`）連續刪除。
+- **候選詞橫向捲動列與展開面板**：橫向滑動瀏覽候選詞，超過 4 個時可點擊右側 **`[⌄]`** 展開 4 欄大候選字網格；點擊第 1 順位高亮詞可整句上屏，點擊後方前綴詞可執行「剝洋蔥式分步選字（Partial Commit）」；**長按候選詞**可遺忘該個人學習詞彙；未輸入拼音時自動顯示上下文 Bigram 聯想詞。
+- **人體工學手勢與智慧適配**：
+  - 支援按鍵浮動預覽氣泡、第一排上滑/長按輸入數字 `1-0`、`Z`/`X` 上滑輸入 `;`/`/`、空白鍵水平滑動移動游標、退格鍵左滑清空、**雙擊 Shift 鎖定大寫（Caps Lock）**，以及 **`🌐` 地球鍵**一鍵切換其他系統輸入法。
+  - 依輸入框屬性自動切換為**密碼無痕英文模式**、**數字／電話九宮格面板**或 **URL／Email 快捷列**（`@`、`.com`、`.hk`），並針對橫向螢幕自動調整鍵盤高度。
+  - 可於主程式介面調整按鍵震動回饋、鍵盤高度（緊湊／標準／舒適）、6 項模糊音開關，以及透過 **TSV 格式匯出／匯入個人學習詞庫**。
 
 ---
 
@@ -94,7 +103,7 @@ Built in tribute to the classic CPIME, **CPIME-Next** is powered by a high-perfo
 
 | 輸入 / Input | 口語模式 `[粵]` | 書面語模式 `[書]` |
 | :--- | :--- | :--- |
-| `keoideihaidoukinggai` | 佢哋喺度傾偈 | 他們在度聊天 |
+| `keoideihaidoukinggai` | 佢哋喺度傾偈 | 他們正在聊天 |
 | `;I go to school by bus` | 我搭巴士返學校 / 我搭巴士返學 | 我乘巴士去學校 / 我坐巴士上學 |
 | `lift` | 𨋢（優先） | 升降機 / 電梯（優先） |
 | `afternoon` | 晏晝 / 下午 | 下午 / 中午（優先） |
@@ -165,18 +174,20 @@ cpime/
 │   └── requirements.txt                        # Python 依賴清單 (opencc-python-reimplemented)
 ├── windows/                                    # [Rust] cpime-win Windows 桌面端獨立輸入法前端
 │   └── src/
-│       ├── main.rs                             # 程式進入點、可攜式詞庫路徑解析與訊息迴圈
+│       ├── main.rs                             # 程式進入點、DPI 感知、可攜式詞庫路徑解析與訊息迴圈
+│       ├── config.rs                           # config.toml 熱鍵、全半形標點與模糊音設定檔解析
 │       ├── hook.rs                             # WH_KEYBOARD_LL 全域鍵盤攔截與狀態機
 │       ├── overlay.rs                          # WS_EX_NOACTIVATE 無焦點深色浮動候選視窗
 │       ├── injector.rs                         # SendInput UTF-16 安全上屏與防自我攔截標記
 │       └── tray.rs                             # Shell_NotifyIconW 動態 GDI 圖示（粵/書/譯/英）與右鍵選單
 └── android/                                    # [Kotlin / Jetpack Compose] Android 行動端輸入法
     └── app/src/main/java/com/andyhui/cpime/
-        ├── MainActivity.kt                     # 啟用引導頁與即時試打測試區
-        ├── CantoneseIMEService.kt              # InputMethodService 與 Compose 生命週期綁定
-        ├── KeyboardScreen.kt                   # 軟鍵盤 UI（工具列、候選列、QWERTY、標點與符號盤）
+        ├── MainActivity.kt                     # 啟用引導頁、偏好設定、TSV 詞庫備份與即時試打區
+        ├── ImePrefs.kt                         # 鍵盤體驗與模糊音偏好設定儲存
+        ├── CantoneseIMEService.kt              # InputMethodService 與非同步引擎執行緒排程
+        ├── KeyboardScreen.kt                   # 軟鍵盤 UI（工具列、候選列、4 欄面板、QWERTY 與數字盤）
         ├── NativeEngine.kt                     # Kotlin JNI 包裝器
-        └── AssetHelper.kt                      # APK 內建詞庫解壓與複製助手
+        └── AssetHelper.kt                      # APK 內建詞庫解壓與版本校驗複製助手
 ```
 
 ---
@@ -239,7 +250,7 @@ cargo run --release -p cpime-win
    rustup target add aarch64-linux-android x86_64-linux-android
    cargo install cargo-ndk
    cd core
-   cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p cpime-core
+   cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p cpime-core --features jni
    ```
 3. 於 `android/` 目錄下使用 Gradle 打包 Debug APK：
    ```bash
@@ -252,12 +263,18 @@ cargo run --release -p cpime-win
 
 專案已配置 `.github/workflows/release.yml`：
 - 推送版本標籤（例如 `git tag v0.1.0 && git push origin v0.1.0`），或在 GitHub Actions 頁面手動觸發 **`Release Windows & Android Packages`** workflow。
-- CI 會自動編譯完整詞庫、建置 Windows Release 可攜式壓縮包與 Android APK，並自動建立 GitHub Release 上傳 **`CPIME-Next-Windows-x64.zip`** 與 **`CPIME-Next-Android-debug.apk`**。
+- CI 會自動編譯完整詞庫、建置 Windows Release 可攜式壓縮包與 Android APK，並自動建立 GitHub Release 上傳 **`CPIME-Next-Windows-x64.zip`** 與 **`CPIME-Next-Android-universal.apk`**。
 
 ---
 
 ## 授權與致謝 / Acknowledgments & License
 
-- **粵語詞彙資料來源**：[rime/rime-cantonese](https://github.com/rime/rime-cantonese)
-- **英漢詞彙資料來源**：[skywind3000/ECDICT](https://github.com/skywind3000/ECDICT)
+- **專案授權 / Project License**：**CPIME-Next** 原始碼採用 **[MIT License](LICENSE)** 開源授權。
+- **第三方詞庫資料來源 / Third-Party Lexicon Data**：
+  - 粵語詞彙資料：[rime/rime-cantonese](https://github.com/rime/rime-cantonese)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）
+  - 英漢詞彙資料：[skywind3000/ECDICT](https://github.com/skywind3000/ECDICT)（MIT License）
+- **社群與安全文件 / Community & Security**：
+  - 貢獻指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+  - 安全政策與漏洞回報：[SECURITY.md](SECURITY.md)
+  - 行為準則：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - 致敬經典廣東話拼音輸入法 **CPIME**，讓粵語輸入與英漢混打在現代跨平台環境下繼續傳承。

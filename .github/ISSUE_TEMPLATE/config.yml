@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Security Vulnerability Report / 安全漏洞私密回報"
+    url: "https://github.com/andyhui610/cpime-next/security/advisories/new"
+    about: "請勿於公開 Issue 揭露安全漏洞，點擊此處透過 GitHub Security Advisories 私密回報 / Report security vulnerabilities privately via GitHub Security Advisories."

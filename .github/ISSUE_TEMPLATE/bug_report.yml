@@ -1,0 +1,57 @@
+name: "Bug Report / 問題回報"
+description: "回報 Windows、Android 或核心引擎的異常與錯誤"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝你協助改善 CPIME-Next！請提供盡可能完整的資訊以便我們重現與修復問題。
+        *(若為安全漏洞，請勿於此公開回報，請改用 GitHub Security Advisories。)*
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: "影響平台 / Platform"
+      description: "請選擇發生問題的組件或平台"
+      options:
+        - "Windows Desktop IME"
+        - "Android IME"
+        - "Rust Core Engine"
+        - "Lexicon Build Tools"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "版本號 / Version"
+      description: "請填入使用的版本標籤或 commit（例如 v0.3.0）"
+      placeholder: "v0.3.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "問題描述與輸入範例 / Description & Input Example"
+      description: "請說明實際發生的問題，並盡量提供輸入字串、預期候選詞與實際結果"
+      placeholder: |
+        - 作業系統／裝置型號：
+        - 輸入模式（粵 / 書 / 譯 / 英）：
+        - 輸入字串：
+        - 預期候選詞／行為：
+        - 實際結果：
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: "重現步驟 / Steps to Reproduce"
+      description: "請依序條列重現此問題的操作步驟"
+      placeholder: |
+        1. 切換至「粵」模式
+        2. 輸入 ...
+        3. 按下 ...
+    validations:
+      required: true

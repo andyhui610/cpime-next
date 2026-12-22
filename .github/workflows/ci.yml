@@ -38,6 +38,9 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace
 
+      - name: Run cpime-core JNI feature tests
+        run: cargo test -p cpime-core --features jni
+
       - name: Build Windows IME (release)
         run: cargo build --release -p cpime-win
 
@@ -86,7 +89,7 @@ jobs:
 
       - name: Cross-compile cpime-core JNI libraries (.so)
         working-directory: core
-        run: cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p cpime-core
+        run: cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p cpime-core --features jni
 
       - name: Setup Java 17
         uses: actions/setup-java@v5

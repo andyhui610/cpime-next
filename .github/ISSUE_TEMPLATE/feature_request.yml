@@ -1,0 +1,43 @@
+name: "Feature Request & Lexicon Suggestion / 功能與詞庫建議"
+description: "提出新功能構想、粵拼方案支援或廣東話詞彙建議"
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        歡迎提出任何功能建議、粵拼方案相容性改進、英譯粵句型或詞庫增修建議！
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "建議分類 / Category"
+      description: "請選擇最符合此建議的分類"
+      options:
+        - "粵拼與詞庫"
+        - "英譯粵整句"
+        - "Windows 前端"
+        - "Android 前端"
+        - "其他"
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: "需求背景與痛點 / Problem or Motivation"
+      description: "請說明你遇到的使用場景、痛點，或為什麼這項改進有幫助"
+      placeholder: "例如：在日常輸入某個高頻粵語詞彙或使用特定快捷鍵時..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "建議實作方式或範例 / Proposed Solution or Examples"
+      description: "請描述期望的行為、介面設計，或提供具體的詞條／粵拼／英譯粵對照範例"
+      placeholder: |
+        例如：
+        - 輸入：...
+        - 期望候選詞：...
+    validations:
+      required: true
